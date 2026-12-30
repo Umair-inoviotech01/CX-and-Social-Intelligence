@@ -177,8 +177,125 @@ def record_sync_run_error(
     conn.commit()
 
 
+def _is_webhook_job(payload: dict[str, Any]) -> bool:
+    return str(payload.get("type") or "").strip().lower() == "webhook"
+
+
+def _is_gbp_job(payload: dict[str, Any]) -> bool:
+    return str(payload.get("type") or "").strip().lower() == "gbp"
+
+
+def _is_listing_publish_job(payload: dict[str, Any]) -> bool:
+    return str(payload.get("type") or "").strip().lower() == "listing_publish"
+
+
+def _require_listing_publish_ids(payload: dict[str, Any]) -> tuple[str, int]:
+    org_id = require_org_id(
+        None if payload.get("org_id") is None else str(payload.get("org_id"))
+    )
+    change_id = payload.get("change_id")
+    if change_id is None:
+        raise ValueError("change_id is required")
+    return org_id, int(change_id)
+
+
+def _require_gbp_job_ids(payload: dict[str, Any]) -> tuple[str, int]:
+    org_id = require_org_id(
+        None if payload.get("org_id") is None else str(payload.get("org_id"))
+    )
+    sync_run_id = payload.get("sync_run_id")
+    if sync_run_id is None:
+        raise ValueError("sync_run_id is required")
+    return org_id, int(sync_run_id)
+
+
+def handle_webhook_job(conn: psycopg.Connection, payload: dict[str, Any]) -> None:
+    org_id = require_org_id(
+        None if payload.get("org_id") is None else str(payload.get("org_id"))
+    )
+    webhook_event_id = payload.get("webhook_event_id")
+    if webhook_event_id is None:
+        raise ValueError("webhook_event_id is required")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            select id, org_id, provider, event_id
+            from public.webhook_events
+            where id = %s
+              and org_id = %s
+            """,
+            (int(webhook_event_id), org_id),
+        )
+        event = cur.fetchone()
+    if event is None:
+        raise RuntimeError("webhook event not found for org_id")
+
+
+def handle_listing_publish_job(conn: psycopg.Connection, payload: dict[str, Any]) -> None:
+    from app.gbp.changes import publish_listing_change
+
+    org_id, change_id = _require_listing_publish_ids(payload)
+    publish_listing_change(conn, org_id=org_id, change_id=change_id)
+
+
+def mark_listing_change_failed(
+    conn: psycopg.Connection,
+    *,
+    org_id: str,
+    change_id: int,
+) -> None:
+    scoped_org_id = require_org_id(org_id)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update public.listing_changes
+            set status = 'failed',
+                updated_at = now()
+            where id = %s
+              and org_id = %s
+              and status = 'approved'
+            """,
+            (change_id, scoped_org_id),
+        )
+    conn.commit()
+
+
+def handle_gbp_job(conn: psycopg.Connection, payload: dict[str, Any]) -> None:
+    from app.gbp.sync import sync_gbp_data
+
+    org_id, sync_run_id = _require_gbp_job_ids(payload)
+    mark_sync_run_running(conn, org_id=org_id, sync_run_id=sync_run_id)
+    fetched, inserted = sync_gbp_data(conn, org_id=org_id)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update public.sync_runs
+            set fetched = %s,
+                inserted = %s
+            where id = %s
+              and org_id = %s
+            """,
+            (fetched, inserted, sync_run_id, org_id),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError("sync run not found for org_id")
+    conn.commit()
+    mark_sync_run_succeeded(conn, org_id=org_id, sync_run_id=sync_run_id)
+
+
 def handle_job(conn: psycopg.Connection, job: dict[str, Any]) -> None:
     payload = _payload(job)
+    if _is_webhook_job(payload):
+        handle_webhook_job(conn, payload)
+        return
+    if _is_gbp_job(payload):
+        handle_gbp_job(conn, payload)
+        return
+    if _is_listing_publish_job(payload):
+        handle_listing_publish_job(conn, payload)
+        return
+
     org_id, source_id, sync_run_id = _require_job_ids(payload)
     mark_sync_run_running(conn, org_id=org_id, sync_run_id=sync_run_id)
 
@@ -198,109 +315,80 @@ def handle_job(conn: psycopg.Connection, job: dict[str, Any]) -> None:
 
     connector = get_connector(source["type"])
     items, next_cursor = connector.fetch(source["query"], source["cursor"])
-    inserted = _store_mentions(
+    _persist_items_and_cursor(
         conn,
         org_id=org_id,
         source_id=source_id,
-        items=items,
-    )
-    _save_source_cursor(
-        conn,
-        org_id=org_id,
-        source_id=source_id,
-        cursor=next_cursor,
-    )
-    _update_sync_run_counts(
-        conn,
-        org_id=org_id,
         sync_run_id=sync_run_id,
-        fetched=len(items),
-        inserted=inserted,
+        items=items,
+        cursor=next_cursor,
     )
     mark_sync_run_succeeded(conn, org_id=org_id, sync_run_id=sync_run_id)
 
 
-def _store_mentions(
+def _persist_items_and_cursor(
     conn: psycopg.Connection,
     *,
     org_id: str,
     source_id: int,
+    sync_run_id: int,
     items: list[dict[str, Any]],
+    cursor: str | None,
 ) -> int:
+    """Insert mentions and save the cursor in a single transaction."""
     scoped_org_id = require_org_id(org_id)
     inserted = 0
-    with conn.cursor() as cur:
-        for item in items:
+    try:
+        with conn.cursor() as cur:
+            for item in items:
+                cur.execute(
+                    """
+                    insert into public.mentions (
+                        org_id, source_id, external_id, author, body, published_at, url
+                    )
+                    values (%s, %s, %s, %s, %s, %s, %s)
+                    on conflict (org_id, source_id, external_id) do nothing
+                    """,
+                    (
+                        scoped_org_id,
+                        source_id,
+                        item["external_id"],
+                        item.get("author"),
+                        item.get("body"),
+                        item.get("published_at"),
+                        item.get("url"),
+                    ),
+                )
+                inserted += cur.rowcount
             cur.execute(
                 """
-                insert into public.mentions (
-                    org_id, source_id, external_id, author, body, published_at, url
-                )
-                values (%s, %s, %s, %s, %s, %s, %s)
-                on conflict (org_id, source_id, external_id) do nothing
+                update public.sources
+                set cursor = %s,
+                    updated_at = now()
+                where id = %s
+                  and org_id = %s
                 """,
-                (
-                    scoped_org_id,
-                    source_id,
-                    item["external_id"],
-                    item.get("author"),
-                    item.get("body"),
-                    item.get("published_at"),
-                    item.get("url"),
-                ),
+                (cursor, source_id, scoped_org_id),
             )
-            inserted += cur.rowcount
-    conn.commit()
+            if cur.rowcount != 1:
+                raise RuntimeError("source not found for org_id")
+            cur.execute(
+                """
+                update public.sync_runs
+                set fetched = %s,
+                    inserted = %s
+                where id = %s
+                  and org_id = %s
+                """,
+                (len(items), inserted, sync_run_id, scoped_org_id),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError("sync run not found for org_id")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return inserted
-
-
-def _save_source_cursor(
-    conn: psycopg.Connection,
-    *,
-    org_id: str,
-    source_id: int,
-    cursor: str | None,
-) -> None:
-    scoped_org_id = require_org_id(org_id)
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            update public.sources
-            set cursor = %s,
-                updated_at = now()
-            where id = %s
-              and org_id = %s
-            """,
-            (cursor, source_id, scoped_org_id),
-        )
-        if cur.rowcount != 1:
-            raise RuntimeError("source not found for org_id")
-    conn.commit()
-
-
-def _update_sync_run_counts(
-    conn: psycopg.Connection,
-    *,
-    org_id: str,
-    sync_run_id: int,
-    fetched: int,
-    inserted: int,
-) -> None:
-    scoped_org_id = require_org_id(org_id)
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            update public.sync_runs
-            set fetched = %s,
-                inserted = %s
-            where id = %s
-              and org_id = %s
-            """,
-            (fetched, inserted, sync_run_id, scoped_org_id),
-        )
-        if cur.rowcount != 1:
-            raise RuntimeError("sync run not found for org_id")
-    conn.commit()
 
 
 def process_job(
@@ -313,14 +401,29 @@ def process_job(
     payload = {}
     org_id = None
     sync_run_id = None
+    change_id = None
 
     try:
         payload = _payload(job)
-        org_id, _, sync_run_id = _require_job_ids(payload)
+        if _is_webhook_job(payload):
+            org_id = require_org_id(
+                None if payload.get("org_id") is None else str(payload.get("org_id"))
+            )
+        elif _is_gbp_job(payload):
+            org_id, sync_run_id = _require_gbp_job_ids(payload)
+        elif _is_listing_publish_job(payload):
+            org_id, change_id = _require_listing_publish_ids(payload)
+        else:
+            org_id, _, sync_run_id = _require_job_ids(payload)
         handler(conn, job)
     except Exception as exc:
         error = str(exc)
         logger.warning("job %s failed on attempt %s: %s", msg_id, read_ct, error)
+        try:
+            conn.rollback()
+        except Exception:
+            logger.exception("could not roll back failed job %s", msg_id)
+
         if org_id and sync_run_id is not None:
             try:
                 if read_ct >= MAX_ATTEMPTS:
@@ -339,6 +442,12 @@ def process_job(
                     )
             except (OrgScopeError, RuntimeError):
                 logger.exception("could not update sync run for job %s", msg_id)
+
+        if org_id and change_id is not None and read_ct >= MAX_ATTEMPTS:
+            try:
+                mark_listing_change_failed(conn, org_id=org_id, change_id=change_id)
+            except (OrgScopeError, RuntimeError):
+                logger.exception("could not mark listing change failed for job %s", msg_id)
 
         if read_ct >= MAX_ATTEMPTS:
             archive_job(conn, msg_id)
@@ -376,6 +485,67 @@ def enqueue_job(conn: psycopg.Connection, payload: dict[str, Any]) -> int:
         "org_id": org_id,
         "source_id": source_id,
         "sync_run_id": sync_run_id,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "select pgmq.send(%s, %s) as msg_id",
+            (QUEUE_NAME, Jsonb(message)),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return int(row["msg_id"])
+
+
+def enqueue_gbp_job(conn: psycopg.Connection, payload: dict[str, Any]) -> int:
+    org_id, sync_run_id = _require_gbp_job_ids(payload)
+    message = {
+        "type": "gbp",
+        "org_id": org_id,
+        "sync_run_id": sync_run_id,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "select pgmq.send(%s, %s) as msg_id",
+            (QUEUE_NAME, Jsonb(message)),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return int(row["msg_id"])
+
+
+def enqueue_listing_publish_job(conn: psycopg.Connection, payload: dict[str, Any]) -> int:
+    org_id, change_id = _require_listing_publish_ids(payload)
+    message = {
+        "type": "listing_publish",
+        "org_id": org_id,
+        "change_id": change_id,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "select pgmq.send(%s, %s) as msg_id",
+            (QUEUE_NAME, Jsonb(message)),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return int(row["msg_id"])
+
+
+def enqueue_webhook_job(conn: psycopg.Connection, payload: dict[str, Any]) -> int:
+    org_id = require_org_id(
+        None if payload.get("org_id") is None else str(payload.get("org_id"))
+    )
+    webhook_event_id = payload.get("webhook_event_id")
+    event_id = payload.get("event_id")
+    provider = payload.get("provider")
+    if webhook_event_id is None or not event_id or not provider:
+        raise ValueError("webhook_event_id, event_id and provider are required")
+
+    message = {
+        "type": "webhook",
+        "org_id": org_id,
+        "provider": str(provider),
+        "event_id": str(event_id),
+        "webhook_event_id": int(webhook_event_id),
     }
     with conn.cursor() as cur:
         cur.execute(

@@ -24,6 +24,22 @@ class FakeCursor:
         normalized = " ".join(sql.split()).lower()
         if "from pgmq.read" in normalized:
             self._rows = list(self.conn.jobs)
+        elif "from public.webhook_events" in normalized:
+            self._rows = [
+                {
+                    "id": 5,
+                    "org_id": 1,
+                    "provider": "test",
+                    "event_id": "evt-1",
+                }
+            ]
+            if params:
+                event_id, org_id = params
+                self._rows = [
+                    row
+                    for row in self._rows
+                    if row["id"] == event_id and str(row["org_id"]) == str(org_id)
+                ]
         elif "from public.sources" in normalized:
             self._rows = list(self.conn.sources)
             if params:
@@ -79,12 +95,18 @@ class FakeConnection:
         self.archived: list[int] = []
         self.retried: list[int] = []
         self.commits = 0
+        self.rollbacks = 0
+        self.commit_marks: list[int] = []
 
     def cursor(self) -> FakeCursor:
         return FakeCursor(self)
 
     def commit(self) -> None:
         self.commits += 1
+        self.commit_marks.append(len(self.statements))
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
 
 
 def _job(read_ct: int = 1, **payload: Any) -> dict[str, Any]:
@@ -165,3 +187,57 @@ def test_missing_org_id_on_fifth_attempt_archives_without_unscoped_update() -> N
     assert result == "failed"
     assert conn.archived == [7]
     assert conn.sync_updates == []
+
+
+def test_webhook_job_is_processed_for_org_id() -> None:
+    conn = FakeConnection()
+    job = {
+        "msg_id": 8,
+        "read_ct": 1,
+        "message": {
+            "type": "webhook",
+            "org_id": 1,
+            "provider": "test",
+            "event_id": "evt-1",
+            "webhook_event_id": 5,
+        },
+    }
+    result = process_job(conn, job)
+    assert result == "succeeded"
+    assert conn.archived == [8]
+    event_sql = [
+        " ".join(sql.split()).lower()
+        for sql, _ in conn.statements
+        if "from public.webhook_events" in sql.lower()
+    ]
+    assert event_sql
+    assert all("org_id" in sql for sql in event_sql)
+
+
+def test_handle_job_saves_mentions_and_cursor_in_one_transaction() -> None:
+    conn = FakeConnection()
+    handle_job(conn, _job())
+
+    mention_indexes = [
+        index
+        for index, (sql, _) in enumerate(conn.statements)
+        if "insert into public.mentions" in sql.lower()
+    ]
+    cursor_indexes = [
+        index
+        for index, (sql, _) in enumerate(conn.statements)
+        if "update public.sources" in sql.lower()
+    ]
+    assert mention_indexes
+    assert cursor_indexes
+    persist_start = min(mention_indexes)
+    persist_end = max(cursor_indexes)
+    commits_during_persist = [
+        mark for mark in conn.commit_marks if persist_start < mark <= persist_end
+    ]
+    assert commits_during_persist == []
+    assert any(mark > persist_end for mark in conn.commit_marks)
+    insert_sql = " ".join(conn.statements[mention_indexes[0]][0].split()).lower()
+    assert "on conflict (org_id, source_id, external_id) do nothing" in insert_sql
+    cursor_sql = " ".join(conn.statements[cursor_indexes[0]][0].split()).lower()
+    assert "org_id" in cursor_sql

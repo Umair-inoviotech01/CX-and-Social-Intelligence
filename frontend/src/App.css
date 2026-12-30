@@ -1,5 +1,5 @@
 .page {
-  width: min(720px, calc(100% - 32px));
+  width: min(1040px, calc(100% - 32px));
   margin: 48px auto;
   display: flex;
   flex-direction: column;
@@ -24,4 +24,264 @@
 
 .error {
   color: #b42318;
+}
+
+.auth-form,
+.card label {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.auth-form input,
+.card select,
+.card input,
+.card button,
+.page > button,
+.auth-form button {
+  font: inherit;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+
+.auth-form button,
+.card button,
+.page > button {
+  cursor: pointer;
+  background: #111827;
+  color: #fff;
+  border-color: #111827;
+}
+
+.link-button {
+  margin-top: 12px;
+  background: transparent;
+  color: var(--text-h);
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.result {
+  margin-top: 12px;
+  white-space: pre-wrap;
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tabs button {
+  font: inherit;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-h);
+  cursor: pointer;
+}
+
+.tabs button.active {
+  background: #111827;
+  color: #fff;
+  border-color: #111827;
+}
+
+.search-form {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr auto;
+  gap: 12px;
+  align-items: end;
+  margin: 16px 0;
+}
+
+.search-form label {
+  margin: 0;
+}
+
+.search-form input,
+.card input[type='search'],
+.card input[type='date'] {
+  font: inherit;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+
+.mention-list,
+.health-list {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mention-list li,
+.health-list li {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.health-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+}
+
+.meta {
+  color: var(--text);
+  font-size: 14px;
+}
+
+.pager {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-top: 16px;
+}
+
+.reply-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.reply-box textarea,
+.card textarea {
+  font: inherit;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  resize: vertical;
+}
+
+.chart {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.chart-row {
+  display: grid;
+  grid-template-columns: 110px 1fr 48px;
+  gap: 8px;
+  align-items: center;
+}
+
+.chart-bar-wrap {
+  background: #e5e7eb;
+  border-radius: 999px;
+  overflow: hidden;
+  height: 12px;
+}
+
+.chart-bar {
+  display: block;
+  height: 100%;
+  background: #111827;
+}
+
+.chart-label,
+.chart-value {
+  font-size: 13px;
+}
+
+.listing-editor h3,
+.card h3 {
+  margin: 20px 0 8px;
+}
+
+.listing-coords {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.compare-table-wrap {
+  overflow-x: auto;
+  margin: 12px 0 16px;
+}
+
+.compare-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.compare-table th,
+.compare-table td {
+  border-bottom: 1px solid var(--border);
+  padding: 8px;
+  text-align: left;
+  vertical-align: top;
+  font-size: 14px;
+}
+
+.compare-table tr.mismatch td {
+  background: #fff7ed;
+}
+
+.sample-label {
+  display: inline-block;
+  margin: 0 0 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 13px;
+}
+
+.location-tree {
+  list-style: none;
+  padding: 0;
+  margin: 12px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.location-tree .location-tree {
+  margin: 12px 0 0 20px;
+}
+
+.location-tree li {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.rank-form,
+.rank-import {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.preview-panel {
+  margin-top: 20px;
+}
+
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+@media (max-width: 720px) {
+  .search-form,
+  .chart-row,
+  .listing-coords {
+    grid-template-columns: 1fr;
+  }
 }

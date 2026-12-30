@@ -47,3 +47,6 @@ Thumbs.db
 # Supabase local
 supabase/.temp/
 supabase/.branches/
+
+# Mock GBP published listing state
+backend/.mock_gbp_state.json

@@ -1,14 +1,57 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse, RedirectResponse
+from pydantic import BaseModel, Field
 
+from app.audit import audit
+from app.auth import AuthContext, AuthUser, get_current_user, list_memberships, require
 from app.config import get_settings
+from app.mentions import search_mentions
 from app.org_scope import OrgScopeError, filter_by_org_id
+from app.gbp.changes import (
+    approve_listing_change,
+    list_listing_changes,
+    preview_listing_change,
+    reject_listing_change,
+    submit_listing_change,
+)
+from app.gbp.listings import (
+    create_listing_change_draft,
+    get_listing_comparison,
+    list_master_listings,
+    update_master_listing,
+)
+from app.gbp.hierarchy import list_location_tree
+from app.gbp.oauth import create_authorization_url, exchange_authorization_code
+from app.gbp.sync import (
+    create_review_reply,
+    get_gbp_sync_status,
+    list_locations,
+    list_metrics,
+    list_reviews,
+    start_gbp_sync,
+)
+from app.ranks.service import (
+    check_location_ranks,
+    create_rank_keyword,
+    import_rank_csv,
+    list_rank_keywords,
+    list_rank_results,
+)
+from app.reports import build_location_reports, reports_csv
+from app.sync import create_source, start_sync, sync_health
+from app.webhooks import parse_event, store_and_queue_event, verify_signature
 
 app = FastAPI(title="Sentiment Analysis API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+    allow_origins=[
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:15173",
+        "http://localhost:15173",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -16,9 +59,48 @@ app.add_middleware(
 
 # In-memory sample rows used only to demonstrate org-scoped business queries.
 _BUSINESS_ROWS = [
-    {"id": "1", "org_id": "org_a", "label": "alpha"},
-    {"id": "2", "org_id": "org_b", "label": "beta"},
+    {"id": "1", "org_id": "1", "label": "alpha"},
+    {"id": "2", "org_id": "2", "label": "beta"},
 ]
+
+
+class SourceCreate(BaseModel):
+    type: str = Field(min_length=1)
+    query: str = Field(min_length=1)
+
+
+class ReviewReplyCreate(BaseModel):
+    text: str = Field(min_length=1)
+
+
+class MasterListingUpdate(BaseModel):
+    title: str = Field(min_length=1)
+    address: str | None = None
+    phone: str | None = None
+    website: str | None = None
+    hours: dict[str, object] = Field(default_factory=dict)
+    category: str | None = None
+    description: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+
+
+class ListingChangeCreate(BaseModel):
+    fields: list[str] = Field(min_length=1)
+
+
+class RankKeywordCreate(BaseModel):
+    location_id: int
+    keyword: str = Field(min_length=1)
+
+
+class RankCheckRequest(BaseModel):
+    location_id: int
+
+
+class RankCsvImport(BaseModel):
+    location_id: int
+    csv: str = Field(min_length=1)
 
 
 @app.get("/health")
@@ -30,10 +112,430 @@ def health() -> dict[str, object]:
     }
 
 
+@app.get("/api/me")
+def read_me(user: AuthUser = Depends(get_current_user)) -> dict[str, object]:
+    memberships = list_memberships(user.id)
+    return {
+        "user": {"id": user.id, "email": user.email},
+        "memberships": memberships,
+    }
+
+
 @app.get("/api/records")
-def list_records(org_id: str | None = Query(default=None)) -> dict[str, object]:
+def list_records(auth: AuthContext = Depends(require())) -> dict[str, object]:
     try:
-        records = filter_by_org_id(_BUSINESS_ROWS, org_id)
+        records = filter_by_org_id(_BUSINESS_ROWS, auth.org_id)
     except OrgScopeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"org_id": org_id, "records": records}
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "records.list",
+        {"type": "records", "id": auth.org_id},
+    )
+    return {"org_id": auth.org_id, "role": auth.role, "records": records}
+
+
+@app.post("/sources")
+def post_source(
+    body: SourceCreate,
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    source = create_source(org_id=auth.org_id, source_type=body.type, query=body.query)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "source.create",
+        {"type": "source", "id": source["id"]},
+    )
+    return source
+
+
+@app.post("/sources/{source_id}/sync")
+def post_source_sync(
+    source_id: int,
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    sync_run = start_sync(org_id=auth.org_id, source_id=source_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "source.sync",
+        {"type": "source", "id": source_id, "sync_run_id": sync_run["id"]},
+    )
+    return sync_run
+
+
+@app.get("/sync/health")
+def get_sync_health(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return sync_health(org_id=auth.org_id)
+
+
+@app.post("/webhooks/{provider}")
+async def post_webhook(
+    provider: str,
+    request: Request,
+    x_webhook_signature: str | None = Header(default=None, alias="X-Webhook-Signature"),
+) -> dict[str, object]:
+    raw_body = await request.body()
+    verify_signature(raw_body, x_webhook_signature)
+    event = parse_event(raw_body)
+    return store_and_queue_event(
+        provider=provider,
+        event_id=event["event_id"],
+        org_id=event["org_id"],
+        payload=event["payload"],
+    )
+
+
+@app.post("/oauth/google/start")
+def post_google_oauth_start(
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    started = create_authorization_url(org_id=auth.org_id, user_id=auth.user.id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "oauth.google_start",
+        {"type": "oauth", "id": "google"},
+    )
+    return started
+
+
+@app.get("/oauth/google/callback")
+def get_google_oauth_callback(
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+) -> RedirectResponse:
+    settings = get_settings()
+    success_url = settings.google_oauth_success_url or "http://127.0.0.1:15173/"
+    separator = "&" if "?" in success_url else "?"
+    if error:
+        exchange_authorization_code(code="", state=state or "", denied=True)
+        return RedirectResponse(f"{success_url}{separator}gbp=denied", status_code=302)
+    exchange_authorization_code(code=code or "", state=state or "")
+    return RedirectResponse(f"{success_url}{separator}gbp=connected", status_code=302)
+
+
+@app.post("/gbp/sync")
+def post_gbp_sync(
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    sync_run = start_gbp_sync(org_id=auth.org_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "gbp.sync",
+        {"type": "gbp", "id": sync_run["id"]},
+    )
+    return sync_run
+
+
+@app.get("/locations")
+def get_locations(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return list_locations(org_id=auth.org_id)
+
+
+@app.get("/locations/tree")
+def get_location_tree(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return list_location_tree(org_id=auth.org_id)
+
+
+@app.get("/reviews")
+def get_reviews(
+    auth: AuthContext = Depends(require()),
+    location: int | None = Query(default=None),
+    rating: int | None = Query(default=None),
+    status: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+) -> dict[str, object]:
+    return list_reviews(
+        org_id=auth.org_id,
+        location_id=location,
+        rating=rating,
+        status=status,
+        page=page,
+    )
+
+
+@app.get("/metrics")
+def get_metrics(
+    auth: AuthContext = Depends(require()),
+    location: int | None = Query(default=None),
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+) -> dict[str, object]:
+    return list_metrics(
+        org_id=auth.org_id,
+        location_id=location,
+        date_from=from_,
+        date_to=to,
+    )
+
+
+@app.get("/gbp/status")
+def get_gbp_status(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return get_gbp_sync_status(org_id=auth.org_id)
+
+
+@app.post("/reviews/{review_id}/reply")
+def post_review_reply(
+    review_id: int,
+    body: ReviewReplyCreate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    reply = create_review_reply(
+        org_id=auth.org_id,
+        review_id=review_id,
+        user_id=auth.user.id,
+        text=body.text,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "review.reply",
+        {"type": "review", "id": review_id, "reply_id": reply["id"]},
+    )
+    return reply
+
+
+@app.get("/listing-changes")
+def get_listing_changes(
+    auth: AuthContext = Depends(require()),
+    status: str | None = Query(default=None),
+) -> dict[str, object]:
+    return list_listing_changes(org_id=auth.org_id, status=status)
+
+
+@app.get("/listing-changes/{change_id}/preview")
+def get_listing_change_preview(
+    change_id: int,
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return preview_listing_change(org_id=auth.org_id, change_id=change_id)
+
+
+@app.post("/listing-changes/{change_id}/submit")
+def post_listing_change_submit(
+    change_id: int,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    change = submit_listing_change(org_id=auth.org_id, change_id=change_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "listing.change_submit",
+        {"type": "listing_change", "id": change_id},
+    )
+    return change
+
+
+@app.post("/listing-changes/{change_id}/approve")
+def post_listing_change_approve(
+    change_id: int,
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    change = approve_listing_change(
+        org_id=auth.org_id,
+        change_id=change_id,
+        user_id=auth.user.id,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "listing.change_approve",
+        {"type": "listing_change", "id": change_id},
+    )
+    return change
+
+
+@app.post("/listing-changes/{change_id}/reject")
+def post_listing_change_reject(
+    change_id: int,
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    change = reject_listing_change(
+        org_id=auth.org_id,
+        change_id=change_id,
+        user_id=auth.user.id,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "listing.change_reject",
+        {"type": "listing_change", "id": change_id},
+    )
+    return change
+
+
+@app.get("/listings")
+def get_listings(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return list_master_listings(org_id=auth.org_id)
+
+
+@app.get("/listings/{location_id}")
+def get_listing(
+    location_id: int,
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return get_listing_comparison(org_id=auth.org_id, location_id=location_id)
+
+
+@app.put("/listings/{location_id}/master")
+def put_master_listing(
+    location_id: int,
+    body: MasterListingUpdate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    listing = update_master_listing(
+        org_id=auth.org_id,
+        location_id=location_id,
+        payload=body.model_dump(),
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "listing.master_update",
+        {"type": "location", "id": location_id, "master_id": listing["id"]},
+    )
+    return listing
+
+
+@app.post("/listings/{location_id}/changes")
+def post_listing_change(
+    location_id: int,
+    body: ListingChangeCreate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    change = create_listing_change_draft(
+        org_id=auth.org_id,
+        location_id=location_id,
+        user_id=auth.user.id,
+        fields=body.fields,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "listing.change_draft",
+        {"type": "listing_change", "id": change["id"], "location_id": location_id},
+    )
+    return change
+
+
+@app.get("/rank-keywords")
+def get_rank_keywords(
+    auth: AuthContext = Depends(require()),
+    location: int | None = Query(default=None),
+) -> dict[str, object]:
+    return list_rank_keywords(org_id=auth.org_id, location_id=location)
+
+
+@app.post("/rank-keywords")
+def post_rank_keyword(
+    body: RankKeywordCreate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    keyword = create_rank_keyword(
+        org_id=auth.org_id,
+        location_id=body.location_id,
+        keyword=body.keyword,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "rank.keyword_create",
+        {"type": "rank_keyword", "id": keyword["id"], "location_id": body.location_id},
+    )
+    return keyword
+
+
+@app.get("/ranks")
+def get_ranks(
+    auth: AuthContext = Depends(require()),
+    location: int | None = Query(default=None),
+) -> dict[str, object]:
+    return list_rank_results(org_id=auth.org_id, location_id=location)
+
+
+@app.post("/ranks/check")
+def post_rank_check(
+    body: RankCheckRequest,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    payload = check_location_ranks(org_id=auth.org_id, location_id=body.location_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "rank.check",
+        {
+            "type": "location",
+            "id": body.location_id,
+            "inserted": payload.get("inserted"),
+            "source": payload.get("source"),
+        },
+    )
+    return payload
+
+
+@app.post("/ranks/import")
+def post_rank_import(
+    body: RankCsvImport,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    payload = import_rank_csv(
+        org_id=auth.org_id,
+        location_id=body.location_id,
+        csv_text=body.csv,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "rank.import",
+        {
+            "type": "location",
+            "id": body.location_id,
+            "inserted": payload.get("inserted"),
+        },
+    )
+    return payload
+
+
+@app.get("/reports")
+def get_reports(
+    auth: AuthContext = Depends(require()),
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+) -> dict[str, object]:
+    return build_location_reports(org_id=auth.org_id, date_from=from_, date_to=to)
+
+
+@app.get("/reports.csv")
+def get_reports_csv(
+    auth: AuthContext = Depends(require()),
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+) -> PlainTextResponse:
+    payload = build_location_reports(org_id=auth.org_id, date_from=from_, date_to=to)
+    return PlainTextResponse(
+        reports_csv(payload),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=location-reports.csv"},
+    )
+
+
+@app.get("/mentions")
+def get_mentions(
+    auth: AuthContext = Depends(require()),
+    q: str | None = Query(default=None),
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+) -> dict[str, object]:
+    return search_mentions(
+        org_id=auth.org_id,
+        q=q,
+        date_from=from_,
+        date_to=to,
+        page=page,
+    )
