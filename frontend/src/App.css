@@ -1,0 +1,27 @@
+.page {
+  width: min(720px, calc(100% - 32px));
+  margin: 48px auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.lede {
+  color: var(--text);
+}
+
+.card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px 24px;
+  text-align: left;
+  background: var(--bg);
+}
+
+.card h2 {
+  margin-bottom: 8px;
+}
+
+.error {
+  color: #b42318;
+}
