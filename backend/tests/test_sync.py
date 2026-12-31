@@ -67,6 +67,33 @@ def test_create_source_scopes_insert_by_org_id(monkeypatch) -> None:
     assert response.json()["id"] == 10
 
 
+def test_create_youtube_source_scopes_insert_by_org_id(monkeypatch) -> None:
+    _auth(monkeypatch, role="admin")
+    created = {}
+
+    def fake_create_source(*, org_id, source_type, query):
+        created["org_id"] = org_id
+        created["type"] = source_type
+        created["query"] = query
+        return {
+            "id": 11,
+            "org_id": org_id,
+            "type": source_type,
+            "query": query,
+            "cursor": None,
+        }
+
+    monkeypatch.setattr("app.main.create_source", fake_create_source)
+    response = client.post(
+        "/sources",
+        headers=AUTH_HEADERS,
+        json={"type": "youtube", "query": "coffee shop"},
+    )
+    assert response.status_code == 200
+    assert created == {"org_id": "1", "type": "youtube", "query": "coffee shop"}
+    assert "youtube_api_key" not in response.text.lower()
+
+
 def test_sync_rejects_agent_role(monkeypatch) -> None:
     _auth(monkeypatch, role="agent")
     response = client.post("/sources/10/sync", headers=AUTH_HEADERS)
