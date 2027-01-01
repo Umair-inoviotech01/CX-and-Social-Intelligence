@@ -5,6 +5,7 @@ from fastapi import HTTPException
 
 from app.db import get_connection
 from app.org_scope import require_org_id
+from app.sentiment_store import score_missing_mentions
 
 PAGE_SIZE = 20
 
@@ -30,6 +31,7 @@ def search_mentions(
     page: int = 1,
 ) -> dict[str, Any]:
     scoped_org_id = require_org_id(org_id)
+    score_missing_mentions(org_id=scoped_org_id)
     query_text = (q or "").strip()
     start = _parse_date(date_from, "from")
     end = _parse_date(date_to, "to")
@@ -66,7 +68,8 @@ def search_mentions(
             cur.execute(
                 f"""
                 select id, org_id, source_id, external_id, author, body,
-                       published_at, url
+                       published_at, url, sentiment_label, sentiment_score,
+                       sentiment_topic, sentiment_provider, sentiment_corrected
                 from public.mentions
                 where {where_sql}
                 order by published_at desc nulls last, id desc

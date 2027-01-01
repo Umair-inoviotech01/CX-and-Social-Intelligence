@@ -1,5 +1,7 @@
 import json
+import re
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -11,6 +13,16 @@ YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
 SEARCH_MAX_RESULTS = 5
 COMMENTS_MAX_RESULTS = 20
 QUOTA_REASONS = {"quotaExceeded", "dailyLimitExceeded"}
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+HANDLE_RE = re.compile(r"^@[A-Za-z0-9._-]{3,30}$")
+YOUTUBE_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+}
 
 
 class YouTubeQuotaError(RuntimeError):
@@ -39,7 +51,7 @@ class YouTubeConnector:
         owns_client = self._client is None
         try:
             if not state["video_ids"]:
-                state["video_ids"] = self._search_video_ids(client, query)
+                state["video_ids"] = self._resolve_video_ids(client, query)
                 state["video_index"] = 0
                 state["page_token"] = None
 
@@ -53,21 +65,79 @@ class YouTubeConnector:
             if owns_client:
                 client.close()
 
-    def _search_video_ids(self, client: httpx.Client, query: str) -> list[str]:
-        payload = self._get(
-            client,
-            "/search",
-            {
-                "part": "snippet",
-                "type": "video",
-                "q": query,
-                "maxResults": SEARCH_MAX_RESULTS,
-                "key": self.api_key,
-            },
-        )
+    def _resolve_video_ids(self, client: httpx.Client, query: str) -> list[str]:
+        kind, value = parse_youtube_target(query)
+        if kind == "video":
+            return [value]
+        if kind == "channel":
+            channel_id = self._resolve_channel_id(client, value)
+            return self._search_video_ids(client, channel_id=channel_id)
+        return self._search_video_ids(client, query=value)
+
+    def _resolve_channel_id(self, client: httpx.Client, value: str) -> str:
+        if CHANNEL_ID_RE.fullmatch(value):
+            payload = self._get(client, "/channels", {"part": "id", "id": value, "key": self.api_key})
+        elif value.startswith("user:"):
+            payload = self._get(
+                client,
+                "/channels",
+                {"part": "id", "forUsername": value[5:], "key": self.api_key},
+            )
+        elif value.startswith("custom:"):
+            payload = self._get(
+                client,
+                "/search",
+                {
+                    "part": "snippet",
+                    "type": "channel",
+                    "q": value[7:],
+                    "maxResults": 1,
+                    "key": self.api_key,
+                },
+            )
+            for item in payload.get("items") or []:
+                channel_id = ((item.get("id") or {}).get("channelId")) or (
+                    (item.get("snippet") or {}).get("channelId")
+                )
+                if channel_id:
+                    return str(channel_id)
+            raise RuntimeError(f"YouTube channel was not found: {value[7:]}")
+        else:
+            handle = value[1:] if value.startswith("@") else value
+            payload = self._get(
+                client,
+                "/channels",
+                {"part": "id", "forHandle": handle, "key": self.api_key},
+            )
+
+        items = payload.get("items") or []
+        channel_id = (items[0] or {}).get("id") if items else None
+        if not channel_id:
+            raise RuntimeError(f"YouTube channel was not found: {value}")
+        return str(channel_id)
+
+    def _search_video_ids(
+        self,
+        client: httpx.Client,
+        *,
+        query: str | None = None,
+        channel_id: str | None = None,
+    ) -> list[str]:
+        params: dict[str, Any] = {
+            "part": "snippet",
+            "type": "video",
+            "maxResults": SEARCH_MAX_RESULTS,
+            "key": self.api_key,
+        }
+        if channel_id:
+            params["channelId"] = channel_id
+            params["order"] = "date"
+        else:
+            params["q"] = query
+        payload = self._get(client, "/search", params)
         video_ids: list[str] = []
         for item in payload.get("items") or []:
-            video_id = ((item.get("id") or {}).get("videoId"))
+            video_id = (item.get("id") or {}).get("videoId")
             if video_id:
                 video_ids.append(video_id)
         return video_ids
@@ -149,6 +219,98 @@ class YouTubeConnector:
             if _is_quota_error(exc):
                 raise YouTubeQuotaError(str(exc)) from exc
             raise
+
+
+def parse_youtube_target(query: str) -> tuple[str, str]:
+    text = (query or "").strip()
+    if not text:
+        raise RuntimeError("YouTube query is required")
+
+    video_id = _extract_video_id(text)
+    if video_id:
+        return "video", video_id
+    if _looks_like_video_url(text):
+        raise RuntimeError("YouTube video URL is not valid")
+
+    channel = _extract_channel_ref(text)
+    if channel:
+        return "channel", channel
+    if _looks_like_channel_url(text):
+        raise RuntimeError("YouTube channel URL is not valid")
+
+    return "keyword", text
+
+
+def _looks_like_video_url(text: str) -> bool:
+    parsed = _parse_youtube_url(text)
+    if parsed is None:
+        return False
+    host, path, _query = parsed
+    if host.endswith("youtu.be"):
+        return True
+    return path.startswith(("/watch", "/shorts/", "/embed/", "/live/"))
+
+
+def _looks_like_channel_url(text: str) -> bool:
+    parsed = _parse_youtube_url(text)
+    if parsed is None:
+        return False
+    _host, path, _query = parsed
+    return path.startswith(("/channel/", "/@", "/c/", "/user/"))
+
+
+def _extract_video_id(text: str) -> str | None:
+    parsed = _parse_youtube_url(text)
+    if parsed is None:
+        return None
+    host, path, query = parsed
+    candidate = ""
+    if host.endswith("youtu.be"):
+        candidate = path.lstrip("/").split("/", 1)[0]
+    elif path.startswith("/watch"):
+        candidate = (query.get("v") or [""])[0]
+    elif path.startswith(("/shorts/", "/embed/", "/live/")):
+        candidate = path.split("/", 2)[2] if path.count("/") >= 2 else ""
+        candidate = candidate.split("/", 1)[0]
+    if VIDEO_ID_RE.fullmatch(candidate):
+        return candidate
+    return None
+
+
+def _extract_channel_ref(text: str) -> str | None:
+    if HANDLE_RE.fullmatch(text) or CHANNEL_ID_RE.fullmatch(text):
+        return text
+    parsed = _parse_youtube_url(text)
+    if parsed is None:
+        return None
+    _host, path, _query = parsed
+    parts = [part for part in path.split("/") if part]
+    if not parts:
+        return None
+    if parts[0] == "channel" and len(parts) >= 2 and CHANNEL_ID_RE.fullmatch(parts[1]):
+        return parts[1]
+    if parts[0].startswith("@") and HANDLE_RE.fullmatch(parts[0]):
+        return parts[0]
+    if parts[0] == "user" and len(parts) >= 2 and parts[1]:
+        return f"user:{parts[1]}"
+    if parts[0] == "c" and len(parts) >= 2 and parts[1]:
+        return f"custom:{parts[1]}"
+    return None
+
+
+def _parse_youtube_url(text: str) -> tuple[str, str, dict[str, list[str]]] | None:
+    lowered = text.lower()
+    if "://" in text:
+        candidate = text
+    elif "youtube.com" in lowered or "youtu.be" in lowered:
+        candidate = f"https://{text}"
+    else:
+        return None
+    parsed = urlparse(candidate)
+    host = (parsed.hostname or "").lower()
+    if host not in YOUTUBE_HOSTS:
+        return None
+    return host, parsed.path or "", parse_qs(parsed.query)
 
 
 def _load_cursor(cursor: str | None) -> dict[str, Any]:

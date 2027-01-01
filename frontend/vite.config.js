@@ -12,6 +12,7 @@ export default defineConfig({
       '/api': backend,
       '/sources': backend,
       '/mentions': backend,
+      '/media': backend,
       '/sync': backend,
       '/gbp': backend,
       '/locations': backend,
@@ -24,6 +25,10 @@ export default defineConfig({
       '/reports': backend,
       '/reports.csv': backend,
       '/oauth': backend,
+      '/listening-queries': backend,
+      '/sentiment': backend,
+      '/alerts': backend,
+      '/alert-rules': backend,
     },
   },
 })

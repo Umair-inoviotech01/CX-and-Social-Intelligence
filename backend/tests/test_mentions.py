@@ -96,6 +96,7 @@ def test_search_mentions_sql_uses_websearch_and_org_id(monkeypatch) -> None:
             return None
 
     monkeypatch.setattr("app.mentions.get_connection", lambda: FakeConn())
+    monkeypatch.setattr("app.mentions.score_missing_mentions", lambda org_id: 0)
     search_mentions(
         org_id="1",
         q="dashboard",

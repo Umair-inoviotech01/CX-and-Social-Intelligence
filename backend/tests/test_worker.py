@@ -13,6 +13,13 @@ from worker import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _stub_post_sync_hooks(monkeypatch) -> None:
+    monkeypatch.setattr("app.sentiment_store.score_missing_mentions", lambda org_id: 0)
+    monkeypatch.setattr("app.listening.refresh_org_query_matches", lambda org_id: None)
+    monkeypatch.setattr("app.alerts.evaluate_org_alerts", lambda org_id: {"created": 0})
+
+
 class FakeCursor:
     def __init__(self, conn: "FakeConnection") -> None:
         self.conn = conn

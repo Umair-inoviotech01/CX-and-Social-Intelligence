@@ -14,6 +14,7 @@ BACKEND_SECRET_KEYS = (
     "WEBHOOK_SECRET",
     "YOUTUBE_API_KEY",
     "GOOGLE_OAUTH_CLIENT_SECRET",
+    "GEMINI_API_KEY",
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +27,7 @@ def test_health_does_not_leak_secret_values(monkeypatch) -> None:
     monkeypatch.setenv("WEBHOOK_SECRET", "webhook-secret")
     monkeypatch.setenv("YOUTUBE_API_KEY", "youtube-secret")
     monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "google-oauth-secret")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-secret")
 
     response = client.get("/health")
     body = response.text
@@ -37,6 +39,7 @@ def test_health_does_not_leak_secret_values(monkeypatch) -> None:
     assert "webhook-secret" not in body
     assert "youtube-secret" not in body
     assert "google-oauth-secret" not in body
+    assert "gemini-secret" not in body
 
 
 def test_settings_public_status_hides_values() -> None:
@@ -48,6 +51,7 @@ def test_settings_public_status_hides_values() -> None:
         webhook_secret="hidden-webhook",
         youtube_api_key="hidden-youtube",
         google_oauth_client_secret="hidden-google-secret",
+        gemini_api_key="hidden-gemini",
     )
     status = settings.public_status()
     dumped = str(status)
@@ -59,6 +63,7 @@ def test_settings_public_status_hides_values() -> None:
     assert "hidden-webhook" not in dumped
     assert "hidden-youtube" not in dumped
     assert "hidden-google-secret" not in dumped
+    assert "hidden-gemini" not in dumped
 
 
 def test_frontend_env_example_contains_only_public_keys() -> None:

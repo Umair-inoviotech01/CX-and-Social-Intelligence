@@ -15,7 +15,7 @@ from app.connectors import get_connector
 from app.org_scope import OrgScopeError, require_org_id
 
 QUEUE_NAME = "jobs"
-VISIBILITY_TIMEOUT_SECONDS = 30
+VISIBILITY_TIMEOUT_SECONDS = 300
 RETRY_DELAY_SECONDS = 5
 MAX_ATTEMPTS = 5
 POLL_INTERVAL_SECONDS = 2
@@ -189,6 +189,10 @@ def _is_listing_publish_job(payload: dict[str, Any]) -> bool:
     return str(payload.get("type") or "").strip().lower() == "listing_publish"
 
 
+def _is_media_analysis_job(payload: dict[str, Any]) -> bool:
+    return str(payload.get("type") or "").strip().lower() == "media_analysis"
+
+
 def _require_listing_publish_ids(payload: dict[str, Any]) -> tuple[str, int]:
     org_id = require_org_id(
         None if payload.get("org_id") is None else str(payload.get("org_id"))
@@ -197,6 +201,16 @@ def _require_listing_publish_ids(payload: dict[str, Any]) -> tuple[str, int]:
     if change_id is None:
         raise ValueError("change_id is required")
     return org_id, int(change_id)
+
+
+def _require_media_analysis_ids(payload: dict[str, Any]) -> tuple[str, int]:
+    org_id = require_org_id(
+        None if payload.get("org_id") is None else str(payload.get("org_id"))
+    )
+    asset_id = payload.get("asset_id")
+    if asset_id is None:
+        raise ValueError("asset_id is required")
+    return org_id, int(asset_id)
 
 
 def _require_gbp_job_ids(payload: dict[str, Any]) -> tuple[str, int]:
@@ -261,6 +275,36 @@ def mark_listing_change_failed(
     conn.commit()
 
 
+def handle_media_analysis_job(conn: psycopg.Connection, payload: dict[str, Any]) -> None:
+    from app.media_analysis import analyze_media_asset
+
+    org_id, asset_id = _require_media_analysis_ids(payload)
+    analyze_media_asset(org_id=org_id, asset_id=asset_id)
+
+
+def mark_media_analysis_failed(
+    conn: psycopg.Connection,
+    *,
+    org_id: str,
+    asset_id: int,
+    error: str,
+) -> None:
+    scoped_org_id = require_org_id(org_id)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            update public.media_assets
+            set status = 'failed',
+                error = %s,
+                updated_at = now()
+            where id = %s
+              and org_id = %s
+            """,
+            (error, asset_id, scoped_org_id),
+        )
+    conn.commit()
+
+
 def handle_gbp_job(conn: psycopg.Connection, payload: dict[str, Any]) -> None:
     from app.gbp.sync import sync_gbp_data
 
@@ -295,6 +339,9 @@ def handle_job(conn: psycopg.Connection, job: dict[str, Any]) -> None:
     if _is_listing_publish_job(payload):
         handle_listing_publish_job(conn, payload)
         return
+    if _is_media_analysis_job(payload):
+        handle_media_analysis_job(conn, payload)
+        return
 
     org_id, source_id, sync_run_id = _require_job_ids(payload)
     mark_sync_run_running(conn, org_id=org_id, sync_run_id=sync_run_id)
@@ -323,6 +370,13 @@ def handle_job(conn: psycopg.Connection, job: dict[str, Any]) -> None:
         items=items,
         cursor=next_cursor,
     )
+    from app.alerts import evaluate_org_alerts
+    from app.listening import refresh_org_query_matches
+    from app.sentiment_store import score_missing_mentions
+
+    score_missing_mentions(org_id=org_id)
+    refresh_org_query_matches(org_id=org_id)
+    evaluate_org_alerts(org_id=org_id)
     mark_sync_run_succeeded(conn, org_id=org_id, sync_run_id=sync_run_id)
 
 
@@ -402,6 +456,7 @@ def process_job(
     org_id = None
     sync_run_id = None
     change_id = None
+    asset_id = None
 
     try:
         payload = _payload(job)
@@ -413,6 +468,8 @@ def process_job(
             org_id, sync_run_id = _require_gbp_job_ids(payload)
         elif _is_listing_publish_job(payload):
             org_id, change_id = _require_listing_publish_ids(payload)
+        elif _is_media_analysis_job(payload):
+            org_id, asset_id = _require_media_analysis_ids(payload)
         else:
             org_id, _, sync_run_id = _require_job_ids(payload)
         handler(conn, job)
@@ -448,6 +505,17 @@ def process_job(
                 mark_listing_change_failed(conn, org_id=org_id, change_id=change_id)
             except (OrgScopeError, RuntimeError):
                 logger.exception("could not mark listing change failed for job %s", msg_id)
+
+        if org_id and asset_id is not None and read_ct >= MAX_ATTEMPTS:
+            try:
+                mark_media_analysis_failed(
+                    conn,
+                    org_id=org_id,
+                    asset_id=asset_id,
+                    error=error,
+                )
+            except (OrgScopeError, RuntimeError):
+                logger.exception("could not mark media asset failed for job %s", msg_id)
 
         if read_ct >= MAX_ATTEMPTS:
             archive_job(conn, msg_id)
@@ -519,6 +587,23 @@ def enqueue_listing_publish_job(conn: psycopg.Connection, payload: dict[str, Any
         "type": "listing_publish",
         "org_id": org_id,
         "change_id": change_id,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "select pgmq.send(%s, %s) as msg_id",
+            (QUEUE_NAME, Jsonb(message)),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return int(row["msg_id"])
+
+
+def enqueue_media_analysis_job(conn: psycopg.Connection, payload: dict[str, Any]) -> int:
+    org_id, asset_id = _require_media_analysis_ids(payload)
+    message = {
+        "type": "media_analysis",
+        "org_id": org_id,
+        "asset_id": asset_id,
     }
     with conn.cursor() as cur:
         cur.execute(

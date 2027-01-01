@@ -1,4 +1,4 @@
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
@@ -6,7 +6,33 @@ from pydantic import BaseModel, Field
 from app.audit import audit
 from app.auth import AuthContext, AuthUser, get_current_user, list_memberships, require
 from app.config import get_settings
+from app.media import (
+    create_media_asset,
+    get_media_asset,
+    list_media_assets,
+    read_upload,
+    review_media_finding,
+)
+from app.media_logos import create_media_logo, list_media_logos, read_logo_upload
+from app.alerts import (
+    create_alert_rule,
+    evaluate_org_alerts,
+    list_alert_rules,
+    list_alerts,
+    mark_alert_read,
+)
+from app.listening import (
+    list_listening_queries,
+    list_query_matches,
+    preview_listening_query,
+    refresh_query_matches,
+    save_listening_query,
+)
 from app.mentions import search_mentions
+from app.reputation import build_reputation
+from app.sentiment import score_fake_samples
+from app.sentiment_store import correct_mention_sentiment
+from app.trends import build_trends
 from app.org_scope import OrgScopeError, filter_by_org_id
 from app.gbp.changes import (
     approve_listing_change,
@@ -101,6 +127,28 @@ class RankCheckRequest(BaseModel):
 class RankCsvImport(BaseModel):
     location_id: int
     csv: str = Field(min_length=1)
+
+
+class ListeningQueryPreview(BaseModel):
+    query_text: str = Field(min_length=1)
+
+
+class ListeningQuerySave(BaseModel):
+    name: str = Field(min_length=1)
+    query_text: str = Field(min_length=1)
+
+
+class SentimentCorrection(BaseModel):
+    label: str = Field(min_length=1)
+    topic: str | None = None
+
+
+class AlertRuleCreate(BaseModel):
+    name: str = Field(min_length=1)
+    kind: str = Field(min_length=1)
+    query_id: int | None = None
+    threshold: float | None = None
+    min_count: int = Field(default=1, ge=1)
 
 
 @app.get("/health")
@@ -524,6 +572,103 @@ def get_reports_csv(
     )
 
 
+@app.post("/media")
+async def post_media(
+    media_type: str = Form(alias="type"),
+    mention_id: int | None = Form(default=None),
+    file: UploadFile = File(),
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    data, content_type, extension = await read_upload(file, media_type)
+    asset = create_media_asset(
+        org_id=auth.org_id,
+        media_type=media_type,
+        data=data,
+        content_type=content_type,
+        extension=extension,
+        mention_id=mention_id,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "media.upload",
+        {"type": "media_asset", "id": asset["id"], "media_type": asset["type"]},
+    )
+    return asset
+
+
+@app.get("/media")
+def get_media_list(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return list_media_assets(org_id=auth.org_id)
+
+
+@app.post("/media/logos")
+async def post_media_logo(
+    name: str = Form(),
+    file: UploadFile = File(),
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    data, content_type, extension = await read_logo_upload(file)
+    logo = create_media_logo(
+        org_id=auth.org_id,
+        name=name,
+        data=data,
+        content_type=content_type,
+        extension=extension,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "media.logo.upload",
+        {"type": "media_logo", "id": logo["id"]},
+    )
+    return logo
+
+
+@app.get("/media/logos")
+def get_media_logos(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return list_media_logos(org_id=auth.org_id)
+
+
+@app.get("/media/{asset_id}")
+def get_media_detail(
+    asset_id: int,
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return get_media_asset(org_id=auth.org_id, asset_id=asset_id)
+
+
+class FindingReviewRequest(BaseModel):
+    review_status: str = Field(min_length=1)
+
+
+@app.post("/media/{asset_id}/findings/{finding_id}/review")
+def post_media_finding_review(
+    asset_id: int,
+    finding_id: int,
+    body: FindingReviewRequest,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    finding = review_media_finding(
+        org_id=auth.org_id,
+        asset_id=asset_id,
+        finding_id=finding_id,
+        review_status=body.review_status,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        f"media.finding.{finding['review_status']}",
+        {
+            "type": "media_finding",
+            "id": finding["id"],
+            "asset_id": asset_id,
+            "review_status": finding["review_status"],
+        },
+    )
+    return finding
+
+
 @app.get("/mentions")
 def get_mentions(
     auth: AuthContext = Depends(require()),
@@ -539,3 +684,169 @@ def get_mentions(
         date_to=to,
         page=page,
     )
+
+
+@app.post("/listening-queries/preview")
+def post_listening_query_preview(
+    body: ListeningQueryPreview,
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return preview_listening_query(org_id=auth.org_id, query_text=body.query_text)
+
+
+@app.get("/listening-queries")
+def get_listening_queries(
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return list_listening_queries(org_id=auth.org_id)
+
+
+@app.post("/listening-queries")
+def post_listening_query(
+    body: ListeningQuerySave,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    saved = save_listening_query(
+        org_id=auth.org_id,
+        name=body.name,
+        query_text=body.query_text,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "listening_query.saved",
+        {"type": "listening_query", "id": saved["id"], "name": saved["name"]},
+    )
+    return saved
+
+
+@app.post("/listening-queries/{query_id}/refresh")
+def post_listening_query_refresh(
+    query_id: int,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    count = refresh_query_matches(org_id=auth.org_id, query_id=query_id)
+    return {"org_id": auth.org_id, "query_id": query_id, "match_count": count}
+
+
+@app.get("/listening-queries/{query_id}/matches")
+def get_listening_query_matches(
+    query_id: int,
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return list_query_matches(org_id=auth.org_id, query_id=query_id)
+
+
+@app.post("/mentions/{mention_id}/sentiment")
+def post_mention_sentiment(
+    mention_id: int,
+    body: SentimentCorrection,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    mention = correct_mention_sentiment(
+        org_id=auth.org_id,
+        mention_id=mention_id,
+        label=body.label,
+        topic=body.topic,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "mention.sentiment.corrected",
+        {
+            "type": "mention",
+            "id": mention["id"],
+            "label": mention["sentiment_label"],
+        },
+    )
+    return mention
+
+
+@app.get("/sentiment/trends")
+def get_sentiment_trends(
+    auth: AuthContext = Depends(require()),
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = Query(default=None),
+    source_id: int | None = Query(default=None),
+    query_id: int | None = Query(default=None),
+) -> dict[str, object]:
+    return build_trends(
+        org_id=auth.org_id,
+        date_from=from_,
+        date_to=to,
+        source_id=source_id,
+        query_id=query_id,
+    )
+
+
+@app.get("/sentiment/samples")
+def get_sentiment_samples(
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    return {"org_id": auth.org_id, "samples": score_fake_samples()}
+
+
+@app.get("/sentiment/reputation")
+def get_sentiment_reputation(
+    auth: AuthContext = Depends(require()),
+    query_id: int | None = Query(default=None),
+) -> dict[str, object]:
+    return build_reputation(org_id=auth.org_id, query_id=query_id)
+
+
+@app.get("/alert-rules")
+def get_alert_rules(
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return list_alert_rules(org_id=auth.org_id)
+
+
+@app.post("/alert-rules")
+def post_alert_rule(
+    body: AlertRuleCreate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    rule = create_alert_rule(
+        org_id=auth.org_id,
+        name=body.name,
+        kind=body.kind,
+        query_id=body.query_id,
+        threshold=body.threshold,
+        min_count=body.min_count,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "alert_rule.created",
+        {"type": "alert_rule", "id": rule["id"], "kind": rule["kind"]},
+    )
+    return rule
+
+
+@app.get("/alerts")
+def get_alerts(
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return list_alerts(org_id=auth.org_id)
+
+
+@app.post("/alerts/evaluate")
+def post_alerts_evaluate(
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    result = evaluate_org_alerts(org_id=auth.org_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "alerts.evaluated",
+        {"type": "alerts", "created": result["created"]},
+    )
+    return result
+
+
+@app.post("/alerts/{alert_id}/read")
+def post_alert_read(
+    alert_id: int,
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return mark_alert_read(org_id=auth.org_id, alert_id=alert_id)

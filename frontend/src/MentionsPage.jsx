@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { apiFetch } from './lib/api'
 
-function MentionsPage({ orgId }) {
+function MentionsPage({ orgId, role }) {
+  const canCorrect = role === 'admin' || role === 'manager' || role === 'agent'
   const [q, setQ] = useState('')
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
@@ -43,6 +44,20 @@ function MentionsPage({ orgId }) {
   function handleSubmit(event) {
     event.preventDefault()
     loadMentions(1)
+  }
+
+  async function correctLabel(mentionId, label) {
+    setError('')
+    try {
+      await apiFetch(`/mentions/${mentionId}/sentiment`, {
+        orgId,
+        method: 'POST',
+        body: JSON.stringify({ label }),
+      })
+      await loadMentions(page)
+    } catch (err) {
+      setError(err.message)
+    }
   }
 
   const mentions = result?.mentions || []
@@ -96,6 +111,26 @@ function MentionsPage({ orgId }) {
                   </>
                 ) : null}
               </p>
+              <p className="meta">
+                Sentiment: {mention.sentiment_label || 'unscored'}
+                {mention.sentiment_score != null ? ` · ${mention.sentiment_score}` : ''}
+                {mention.sentiment_topic ? ` · ${mention.sentiment_topic}` : ''}
+                {mention.sentiment_provider ? ` · ${mention.sentiment_provider}` : ''}
+                {mention.sentiment_corrected ? ' · corrected' : ''}
+              </p>
+              {canCorrect ? (
+                <div className="evidence-actions">
+                  <button type="button" onClick={() => correctLabel(mention.id, 'positive')}>
+                    Positive
+                  </button>
+                  <button type="button" onClick={() => correctLabel(mention.id, 'neutral')}>
+                    Neutral
+                  </button>
+                  <button type="button" onClick={() => correctLabel(mention.id, 'negative')}>
+                    Negative
+                  </button>
+                </div>
+              ) : null}
             </li>
           ))}
         </ul>

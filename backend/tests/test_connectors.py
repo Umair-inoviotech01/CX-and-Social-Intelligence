@@ -6,7 +6,7 @@ import pytest
 from app.connectors import get_connector
 from app.connectors.http import request_json
 from app.connectors.sample import SAMPLE_ITEMS, SampleConnector
-from app.connectors.youtube import YouTubeConnector, YouTubeQuotaError
+from app.connectors.youtube import YouTubeConnector, YouTubeQuotaError, parse_youtube_target
 
 
 def test_get_connector_selects_source_type() -> None:
@@ -123,6 +123,107 @@ def test_youtube_retries_429_and_5xx_with_backoff(monkeypatch) -> None:
     assert payload == {"ok": True}
     assert attempts["count"] == 3
     assert sleeps == [0.5, 1.0]
+
+
+def _comment_payload(video_id: str = "vid1") -> dict:
+    return {
+        "items": [
+            {
+                "id": "thread-1",
+                "snippet": {
+                    "topLevelComment": {
+                        "id": "comment-1",
+                        "snippet": {
+                            "authorDisplayName": "riley",
+                            "textDisplay": "Loved this video",
+                            "publishedAt": "2026-02-01T00:00:00Z",
+                        },
+                    }
+                },
+            }
+        ]
+    }
+
+
+def test_parse_youtube_target_detects_keyword_channel_and_video() -> None:
+    assert parse_youtube_target("coffee shop reviews") == ("keyword", "coffee shop reviews")
+    assert parse_youtube_target("@northstarcoffee") == ("channel", "@northstarcoffee")
+    assert parse_youtube_target("UCabcdefghijklmnopqrstuv") == (
+        "channel",
+        "UCabcdefghijklmnopqrstuv",
+    )
+    assert parse_youtube_target("https://www.youtube.com/@northstarcoffee") == (
+        "channel",
+        "@northstarcoffee",
+    )
+    assert parse_youtube_target("https://www.youtube.com/watch?v=dQw4w9wgGcQ") == (
+        "video",
+        "dQw4w9wgGcQ",
+    )
+    assert parse_youtube_target("https://youtu.be/dQw4w9wgGcQ") == ("video", "dQw4w9wgGcQ")
+    assert parse_youtube_target("https://www.youtube.com/shorts/dQw4w9wgGcQ") == (
+        "video",
+        "dQw4w9wgGcQ",
+    )
+
+
+def test_youtube_channel_handle_resolves_then_fetches_comments() -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, dict(request.url.params)))
+        if request.url.path.endswith("/channels"):
+            assert request.url.params["forHandle"] == "northstarcoffee"
+            return httpx.Response(200, json={"items": [{"id": "UCabcdefghijklmnopqrstuv"}]})
+        if request.url.path.endswith("/search"):
+            assert request.url.params["channelId"] == "UCabcdefghijklmnopqrstuv"
+            assert "q" not in request.url.params
+            return httpx.Response(200, json={"items": [{"id": {"videoId": "chanvid1"}}]})
+        if request.url.path.endswith("/commentThreads"):
+            assert request.url.params["videoId"] == "chanvid1"
+            return httpx.Response(200, json=_comment_payload("chanvid1"))
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    client = httpx.Client(transport=_youtube_transport(handler))
+    connector = YouTubeConnector(api_key="test-key", client=client)
+    items, next_cursor = connector.fetch("@northstarcoffee", None)
+
+    assert [path for path, _params in calls] == [
+        "/youtube/v3/channels",
+        "/youtube/v3/search",
+        "/youtube/v3/commentThreads",
+    ]
+    assert items[0]["url"] == "https://www.youtube.com/watch?v=chanvid1&lc=comment-1"
+    cached = json.loads(next_cursor)
+    assert cached["video_ids"] == ["chanvid1"]
+
+
+def test_youtube_video_url_skips_search_and_fetches_comments() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/search") or request.url.path.endswith("/channels"):
+            raise AssertionError("video URLs should skip channel lookup and search")
+        if request.url.path.endswith("/commentThreads"):
+            assert request.url.params["videoId"] == "dQw4w9wgGcQ"
+            return httpx.Response(200, json=_comment_payload("dQw4w9wgGcQ"))
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    client = httpx.Client(transport=_youtube_transport(handler))
+    connector = YouTubeConnector(api_key="test-key", client=client)
+    items, next_cursor = connector.fetch("https://www.youtube.com/watch?v=dQw4w9wgGcQ", None)
+
+    assert calls == ["/youtube/v3/commentThreads"]
+    assert items[0]["external_id"] == "comment-1"
+    cached = json.loads(next_cursor)
+    assert cached["video_ids"] == ["dQw4w9wgGcQ"]
+
+
+def test_youtube_rejects_invalid_video_url() -> None:
+    connector = YouTubeConnector(api_key="test-key", client=httpx.Client(transport=_youtube_transport(lambda request: httpx.Response(500))))
+    with pytest.raises(RuntimeError, match="video URL is not valid"):
+        connector.fetch("https://www.youtube.com/watch?v=short", None)
 
 
 def test_youtube_stops_and_reports_quota_errors() -> None:

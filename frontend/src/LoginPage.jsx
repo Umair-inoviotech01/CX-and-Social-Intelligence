@@ -38,12 +38,18 @@ function LoginPage() {
   }
 
   return (
-    <main className="page">
-      <h1>Sentiment Analysis</h1>
-      <p className="lede">Sign in with Supabase Auth to continue.</p>
+    <main className="auth-shell">
+      <section className="auth-card">
+        <div className="brand">
+          <span className="brand-mark">SA</span>
+          <div>
+            <strong>Sentiment Analysis</strong>
+            <p>GBP monitor, listings, and local SEO</p>
+          </div>
+        </div>
+        <h1>{mode === 'login' ? 'Welcome back' : 'Create account'}</h1>
+        <p className="lede">Sign in to open the dashboard.</p>
 
-      <section className="card">
-        <h2>{mode === 'login' ? 'Log in' : 'Create account'}</h2>
         <form className="auth-form" onSubmit={handleSubmit}>
           <label>
             Email

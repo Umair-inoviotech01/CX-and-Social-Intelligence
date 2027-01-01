@@ -21,6 +21,19 @@ class Settings(BaseSettings):
     google_oauth_client_secret: str = ""
     google_oauth_redirect_uri: str = ""
     google_oauth_success_url: str = "http://127.0.0.1:15173/"
+    media_analyzer: str = "local"
+    tesseract_cmd: str = ""
+    yolo_model: str = "yolov8n.pt"
+    ffmpeg_path: str = ""
+    media_keyframe_fps: float = 1.0
+    media_max_keyframes: int = 12
+    whisper_model: str = "small"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
+    sentiment_provider: str = "mock"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.0-flash"
+    gemini_fake_data_only: bool = True
 
     def public_status(self) -> dict[str, bool]:
         """Report whether required settings are present without exposing values."""
@@ -33,6 +46,7 @@ class Settings(BaseSettings):
             "youtube_api_key_configured": bool(self.youtube_api_key),
             "google_oauth_client_id_configured": bool(self.google_oauth_client_id),
             "google_oauth_client_secret_configured": bool(self.google_oauth_client_secret),
+            "gemini_api_key_configured": bool(self.gemini_api_key),
         }
 
 

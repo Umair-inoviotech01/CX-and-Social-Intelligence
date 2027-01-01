@@ -2,29 +2,21 @@
   --text: #4b5563;
   --text-h: #111827;
   --bg: #ffffff;
+  --bg-soft: #f4f6f8;
   --border: #e5e7eb;
-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+  --accent: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --sidebar: #0f172a;
+  --sidebar-text: #cbd5e1;
+  --sans: "Segoe UI", system-ui, Roboto, sans-serif;
+  --shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
 
   font: 16px/1.5 var(--sans);
   color: var(--text);
-  background: #f8fafc;
+  background: var(--bg-soft);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #d1d5db;
-    --text-h: #f9fafb;
-    --bg: #111827;
-    --border: #374151;
-    background: #030712;
-  }
-
-  body {
-    background: #030712;
-  }
 }
 
 * {
@@ -33,6 +25,7 @@
 
 body {
   margin: 0;
+  background: var(--bg-soft);
 }
 
 #root {
@@ -40,13 +33,14 @@ body {
 }
 
 h1,
-h2 {
+h2,
+h3 {
   color: var(--text-h);
-  font-weight: 600;
+  font-weight: 650;
 }
 
 h1 {
-  font-size: 32px;
+  font-size: 28px;
   margin: 0;
 }
 
@@ -57,4 +51,11 @@ h2 {
 
 p {
   margin: 0;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
 }
