@@ -5,29 +5,20 @@ import pytest
 
 from app.connectors import get_connector
 from app.connectors.http import request_json
-from app.connectors.sample import SAMPLE_ITEMS, SampleConnector
 from app.connectors.youtube import YouTubeConnector, YouTubeQuotaError, parse_youtube_target
 
 
 def test_get_connector_selects_source_type() -> None:
-    assert isinstance(get_connector("sample"), SampleConnector)
     assert isinstance(get_connector("youtube"), YouTubeConnector)
+    assert get_connector("hackernews").__class__.__name__ == "HackerNewsConnector"
+    assert get_connector("stackexchange").__class__.__name__ == "StackExchangeConnector"
+    assert get_connector("rss").__class__.__name__ == "RssConnector"
+    assert get_connector("web").__class__.__name__ == "WebConnector"
+    assert get_connector("reddit").__class__.__name__ == "RedditConnector"
+    with pytest.raises(ValueError):
+        get_connector("sample")
     with pytest.raises(ValueError):
         get_connector("unknown")
-
-
-def test_sample_connector_returns_fixed_items_and_cursor() -> None:
-    connector = SampleConnector()
-    items, next_cursor = connector.fetch("", None)
-    assert [item["external_id"] for item in items] == ["sample-1", "sample-2"]
-    assert next_cursor == "2"
-    for item in items:
-        assert set(item) == {"external_id", "author", "body", "published_at", "url"}
-
-    rest, done = connector.fetch("", next_cursor)
-    assert [item["external_id"] for item in rest] == ["sample-3"]
-    assert done is None
-    assert SAMPLE_ITEMS[0]["author"] == "alex"
 
 
 def _youtube_transport(handler):

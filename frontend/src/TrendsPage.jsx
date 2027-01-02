@@ -52,6 +52,7 @@ function TrendsPage({ orgId }) {
   const [to, setTo] = useState('')
   const [sourceId, setSourceId] = useState('')
   const [queryId, setQueryId] = useState('')
+  const [itemType, setItemType] = useState('')
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -67,6 +68,7 @@ function TrendsPage({ orgId }) {
     if (to) params.set('to', to)
     if (sourceId) params.set('source_id', sourceId)
     if (queryId) params.set('query_id', queryId)
+    if (itemType) params.set('type', itemType)
     try {
       const payload = await apiFetch(`/sentiment/trends?${params.toString()}`, { orgId })
       setData(payload)
@@ -119,6 +121,16 @@ function TrendsPage({ orgId }) {
                 {source.type} · {source.query}
               </option>
             ))}
+          </select>
+        </label>
+        <label>
+          Type
+          <select value={itemType} onChange={(event) => setItemType(event.target.value)}>
+            <option value="">All types</option>
+            <option value="post">Post</option>
+            <option value="comment">Comment</option>
+            <option value="feedback">Feedback</option>
+            <option value="blog">Blog</option>
           </select>
         </label>
         <label>

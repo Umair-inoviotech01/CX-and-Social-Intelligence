@@ -50,3 +50,6 @@ supabase/.branches/
 
 # Mock GBP published listing state
 backend/.mock_gbp_state.json
+
+# Downloaded model weights
+*.pt

@@ -1,4 +1,4 @@
-from typing import Protocol, TypedDict
+from typing import NotRequired, Protocol, TypedDict
 
 
 class MentionItem(TypedDict):
@@ -7,6 +7,10 @@ class MentionItem(TypedDict):
     body: str | None
     published_at: str | None
     url: str | None
+    source: NotRequired[str]
+    item_type: NotRequired[str]
+    media_links: NotRequired[list[str]]
+    author_url: NotRequired[str | None]
 
 
 class Connector(Protocol):

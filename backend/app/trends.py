@@ -31,6 +31,7 @@ def build_trends(
     date_to: str | None = None,
     source_id: int | None = None,
     query_id: int | None = None,
+    item_type: str | None = None,
 ) -> dict[str, Any]:
     scoped_org_id = require_org_id(org_id)
     score_missing_mentions(org_id=scoped_org_id)
@@ -48,6 +49,12 @@ def build_trends(
     if source_id is not None:
         filters.append("m.source_id = %s")
         params.append(source_id)
+    mention_type = (item_type or "").strip().lower()
+    if mention_type:
+        if mention_type not in {"post", "comment", "feedback", "blog"}:
+            raise HTTPException(status_code=400, detail="unsupported type filter")
+        filters.append("m.item_type = %s")
+        params.append(mention_type)
     if query_id is not None:
         filters.append(
             """

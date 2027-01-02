@@ -4,6 +4,7 @@ from app.auth import AuthUser
 from app.main import app
 from app.media_analysis import analyze_media_asset
 from tests.e2e_fakes import CONNECTION_TARGETS, E2EStore, FakeConnection
+from worker import handle_job
 
 client = TestClient(app)
 
@@ -44,6 +45,8 @@ def _headers(token: str, org_id: str) -> dict[str, str]:
 
 
 def _install(monkeypatch, store: E2EStore) -> None:
+    monkeypatch.setenv("SENTIMENT_PROVIDER", "mock")
+    monkeypatch.setenv("THEME_PROVIDER", "mock")
     monkeypatch.setattr(
         "app.auth.verify_access_token",
         lambda token: USERS[token],
@@ -152,6 +155,108 @@ def test_media_transcript_query_sentiment_alert_pipeline(monkeypatch) -> None:
     body = reputation.json()
     assert body["negative"] >= 1
     assert body["formula"]["negative_share"] == "negative / (positive + neutral + negative)"
+
+
+def test_sync_media_search_sentiment_alert_pipeline(monkeypatch) -> None:
+    store = E2EStore()
+    store.sources.append(
+        {
+            "id": 3,
+            "org_id": 1,
+            "type": "hackernews",
+            "query": "espresso",
+            "cursor": None,
+        }
+    )
+    _install(monkeypatch, store)
+    headers = _headers("org1-admin", "1")
+
+    class FakeConnector:
+        def fetch(self, query, cursor):
+            return [
+                {
+                    "external_id": "hn-77",
+                    "source": "hackernews",
+                    "item_type": "post",
+                    "author": "ada",
+                    "author_url": "https://news.ycombinator.com/user?id=ada",
+                    "body": "Loved the espresso photo",
+                    "published_at": "2026-12-31T12:00:00Z",
+                    "url": "https://news.ycombinator.com/item?id=77",
+                    "media_links": ["https://cdn.example.com/cup.jpg"],
+                }
+            ], '{"seen":["hn-77"]}'
+
+    monkeypatch.setattr("worker.get_connector", lambda source_type: FakeConnector())
+    monkeypatch.setattr(
+        "app.media_ingest.assert_public_http_url",
+        lambda url, allowed_hosts=None: url,
+    )
+    monkeypatch.setattr(
+        "app.media_ingest._download",
+        lambda url, allowed_hosts: (b"fake-image", "image/jpeg", "image", ".jpg"),
+    )
+
+    saved = client.post(
+        "/listening-queries",
+        headers=headers,
+        json={"name": "Table photo", "query_text": '"table for two"'},
+    )
+    assert saved.status_code == 200
+    query_id = saved.json()["id"]
+    rule = client.post(
+        "/alert-rules",
+        headers=headers,
+        json={
+            "name": "Photo matches",
+            "kind": "new_matches",
+            "query_id": query_id,
+            "min_count": 1,
+        },
+    )
+    assert rule.status_code == 200
+
+    handle_job(
+        FakeConnection(store),
+        {"message": {"org_id": "1", "source_id": 3, "sync_run_id": 1}},
+    )
+    mention = next(row for row in store.mentions if row["external_id"] == "hn-77")
+    assert mention["item_type"] == "post"
+    assert mention["media_links"] == ["https://cdn.example.com/cup.jpg"]
+    assert store.media_assets
+    asset = store.media_assets[0]
+    assert asset["mention_id"] == mention["id"]
+    assert asset["source_url"] == "https://cdn.example.com/cup.jpg"
+
+    handle_job(
+        FakeConnection(store),
+        {"message": {"org_id": "1", "source_id": 3, "sync_run_id": 2}},
+    )
+    assert sum(1 for row in store.mentions if row["external_id"] == "hn-77") == 1
+
+    analyzed = analyze_media_asset(org_id="1", asset_id=int(asset["id"]))
+    assert analyzed["status"] == "ready"
+
+    searched = client.get("/mentions?q=table%20for%20two&source=hackernews&type=post", headers=headers)
+    assert searched.status_code == 200
+    found = searched.json()["mentions"]
+    assert any(row["id"] == mention["id"] for row in found)
+    assert found[0]["sentiment_label"]
+    assert found[0]["sentiment_provider"] == "mock"
+
+    matches = client.get(f"/listening-queries/{query_id}/matches", headers=headers)
+    assert any(
+        row["matched_in"] == "transcript" and row["asset_id"] == asset["id"]
+        for row in matches.json()["matches"]
+    )
+
+    evaluated = client.post("/alerts/evaluate", headers=headers)
+    assert evaluated.status_code == 200
+    assert evaluated.json()["created"] >= 1
+
+    alerts = client.get("/alerts", headers=headers)
+    assert alerts.status_code == 200
+    assert any(row["kind"] == "new_matches" for row in alerts.json()["alerts"])
 
 
 def test_roles_for_pipeline_writes(monkeypatch) -> None:

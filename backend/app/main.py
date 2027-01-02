@@ -13,7 +13,9 @@ from app.media import (
     read_upload,
     review_media_finding,
 )
-from app.media_logos import create_media_logo, list_media_logos, read_logo_upload
+from app.csv_import import import_mentions_csv
+from app.media_ingest import ingest_source_media
+from app.media_logos import create_media_logo, list_logo_matches, list_media_logos, read_logo_upload
 from app.alerts import (
     create_alert_rule,
     evaluate_org_alerts,
@@ -32,6 +34,32 @@ from app.mentions import search_mentions
 from app.reputation import build_reputation
 from app.sentiment import score_fake_samples
 from app.sentiment_store import correct_mention_sentiment
+from app.tags import (
+    apply_org_tag_rules,
+    assign_mention_tag,
+    create_tag,
+    create_tag_rule,
+    delete_mention_tag,
+    delete_tag,
+    delete_tag_rule,
+    enqueue_org_tag_rules,
+    get_tag,
+    list_mention_tags,
+    list_tag_rules,
+    list_tags,
+    seed_sample_tags,
+    update_mention_tag,
+    update_tag,
+    update_tag_rule,
+)
+from app.cohorts import compare_cohorts, compare_cohorts_csv, list_cohort_options
+from app.theme_store import (
+    enqueue_org_theme_extract,
+    extract_org_themes,
+    list_themes,
+    update_theme,
+)
+from app.themes import extract_fake_theme_samples
 from app.trends import build_trends
 from app.org_scope import OrgScopeError, filter_by_org_id
 from app.gbp.changes import (
@@ -149,6 +177,56 @@ class AlertRuleCreate(BaseModel):
     query_id: int | None = None
     threshold: float | None = None
     min_count: int = Field(default=1, ge=1)
+
+
+class TagCreate(BaseModel):
+    name: str = Field(min_length=1)
+    type: str = Field(min_length=1)
+
+
+class TagUpdate(BaseModel):
+    name: str | None = None
+    type: str | None = None
+
+
+class TagRuleCreate(BaseModel):
+    tag_id: int
+    keywords: str = Field(min_length=1)
+
+
+class TagRuleUpdate(BaseModel):
+    keywords: str = Field(min_length=1)
+
+
+class MentionTagCreate(BaseModel):
+    mention_id: int
+    tag_id: int
+    source: str = "manual"
+
+
+class MentionTagUpdate(BaseModel):
+    removed: bool | None = None
+    source: str | None = None
+
+
+class ThemeUpdate(BaseModel):
+    name: str | None = None
+    status: str | None = None
+
+
+class CohortSpec(BaseModel):
+    kind: str
+    tag_id: int | None = None
+    source: str | None = None
+    date_from: str | None = Field(default=None, alias="from")
+    date_to: str | None = Field(default=None, alias="to")
+    label: str | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class CohortCompareRequest(BaseModel):
+    cohorts: list[CohortSpec]
 
 
 @app.get("/health")
@@ -630,6 +708,14 @@ def get_media_logos(auth: AuthContext = Depends(require())) -> dict[str, object]
     return list_media_logos(org_id=auth.org_id)
 
 
+@app.get("/media/logo-matches")
+def get_media_logo_matches(
+    auth: AuthContext = Depends(require()),
+    logo_id: int | None = Query(default=None),
+) -> dict[str, object]:
+    return list_logo_matches(org_id=auth.org_id, logo_id=logo_id)
+
+
 @app.get("/media/{asset_id}")
 def get_media_detail(
     asset_id: int,
@@ -675,6 +761,9 @@ def get_mentions(
     q: str | None = Query(default=None),
     from_: str | None = Query(default=None, alias="from"),
     to: str | None = Query(default=None),
+    source: str | None = Query(default=None),
+    item_type: str | None = Query(default=None, alias="type"),
+    tag_id: int | None = Query(default=None),
     page: int = Query(default=1, ge=1),
 ) -> dict[str, object]:
     return search_mentions(
@@ -682,8 +771,48 @@ def get_mentions(
         q=q,
         date_from=from_,
         date_to=to,
+        source=source,
+        item_type=item_type,
+        tag_id=tag_id,
         page=page,
     )
+
+
+@app.post("/mentions/import")
+async def post_mentions_import(
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+    file: UploadFile = File(...),
+) -> dict[str, object]:
+    raw = await file.read()
+    result = import_mentions_csv(
+        org_id=auth.org_id,
+        filename=file.filename or "import.csv",
+        raw=raw,
+    )
+    from app.alerts import evaluate_org_alerts
+    from app.listening import refresh_org_query_matches
+    from app.sentiment_store import rescore_mock_mentions, score_missing_mentions
+
+    score_missing_mentions(org_id=auth.org_id)
+    rescore_mock_mentions(org_id=auth.org_id)
+    refresh_org_query_matches(org_id=auth.org_id)
+    apply_org_tag_rules(org_id=auth.org_id)
+    extract_org_themes(org_id=auth.org_id)
+    evaluate_org_alerts(org_id=auth.org_id)
+    ingest_source_media(
+        org_id=auth.org_id,
+        source_id=int(result["source_id"]),
+        source_type="csv",
+        items=list(result.get("items") or []),
+    )
+    result.pop("items", None)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "mentions.import",
+        {"type": "source", "id": result["source_id"]},
+    )
+    return result
 
 
 @app.post("/listening-queries/preview")
@@ -769,6 +898,7 @@ def get_sentiment_trends(
     to: str | None = Query(default=None),
     source_id: int | None = Query(default=None),
     query_id: int | None = Query(default=None),
+    item_type: str | None = Query(default=None, alias="type"),
 ) -> dict[str, object]:
     return build_trends(
         org_id=auth.org_id,
@@ -776,6 +906,7 @@ def get_sentiment_trends(
         date_to=to,
         source_id=source_id,
         query_id=query_id,
+        item_type=item_type,
     )
 
 
@@ -850,3 +981,306 @@ def post_alert_read(
     auth: AuthContext = Depends(require()),
 ) -> dict[str, object]:
     return mark_alert_read(org_id=auth.org_id, alert_id=alert_id)
+
+
+@app.get("/tags")
+def get_tags(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return list_tags(org_id=auth.org_id)
+
+
+@app.post("/tags")
+def post_tag(
+    body: TagCreate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    tag = create_tag(org_id=auth.org_id, name=body.name, tag_type=body.type)
+    audit(auth.org_id, auth.user.id, "tag.created", {"type": "tag", "id": tag["id"]})
+    return tag
+
+
+@app.post("/tags/seed-samples")
+def post_tag_seed_samples(
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    payload = seed_sample_tags(org_id=auth.org_id)
+    enqueue_org_tag_rules(org_id=auth.org_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "tag.samples_seeded",
+        {"type": "tags", "created": payload["created"]},
+    )
+    return payload
+
+
+@app.post("/tags/apply-rules")
+def post_tag_apply_rules(
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    msg_id = enqueue_org_tag_rules(org_id=auth.org_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "tag.rules_queued",
+        {"type": "tags", "msg_id": msg_id},
+    )
+    return {"org_id": auth.org_id, "queued": True, "msg_id": msg_id}
+
+
+@app.get("/tags/{tag_id}")
+def get_tag_detail(
+    tag_id: int,
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return get_tag(org_id=auth.org_id, tag_id=tag_id)
+
+
+@app.patch("/tags/{tag_id}")
+def patch_tag(
+    tag_id: int,
+    body: TagUpdate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    tag = update_tag(
+        org_id=auth.org_id,
+        tag_id=tag_id,
+        name=body.name,
+        tag_type=body.type,
+    )
+    audit(auth.org_id, auth.user.id, "tag.updated", {"type": "tag", "id": tag["id"]})
+    return tag
+
+
+@app.delete("/tags/{tag_id}")
+def remove_tag(
+    tag_id: int,
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    payload = delete_tag(org_id=auth.org_id, tag_id=tag_id)
+    audit(auth.org_id, auth.user.id, "tag.deleted", {"type": "tag", "id": tag_id})
+    return payload
+
+
+@app.get("/tag-rules")
+def get_tag_rules(
+    auth: AuthContext = Depends(require()),
+    tag_id: int | None = Query(default=None),
+) -> dict[str, object]:
+    return list_tag_rules(org_id=auth.org_id, tag_id=tag_id)
+
+
+@app.post("/tag-rules")
+def post_tag_rule(
+    body: TagRuleCreate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    rule = create_tag_rule(org_id=auth.org_id, tag_id=body.tag_id, keywords=body.keywords)
+    enqueue_org_tag_rules(org_id=auth.org_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "tag_rule.created",
+        {"type": "tag_rule", "id": rule["id"]},
+    )
+    return rule
+
+
+@app.patch("/tag-rules/{rule_id}")
+def patch_tag_rule(
+    rule_id: int,
+    body: TagRuleUpdate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    rule = update_tag_rule(org_id=auth.org_id, rule_id=rule_id, keywords=body.keywords)
+    enqueue_org_tag_rules(org_id=auth.org_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "tag_rule.updated",
+        {"type": "tag_rule", "id": rule["id"]},
+    )
+    return rule
+
+
+@app.delete("/tag-rules/{rule_id}")
+def remove_tag_rule(
+    rule_id: int,
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    payload = delete_tag_rule(org_id=auth.org_id, rule_id=rule_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "tag_rule.deleted",
+        {"type": "tag_rule", "id": rule_id},
+    )
+    return payload
+
+
+@app.get("/mention-tags")
+def get_mention_tags(
+    auth: AuthContext = Depends(require()),
+    mention_id: int | None = Query(default=None),
+    include_removed: bool = Query(default=True),
+) -> dict[str, object]:
+    return list_mention_tags(
+        org_id=auth.org_id,
+        mention_id=mention_id,
+        include_removed=include_removed,
+    )
+
+
+@app.post("/mention-tags")
+def post_mention_tag(
+    body: MentionTagCreate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    row = assign_mention_tag(
+        org_id=auth.org_id,
+        mention_id=body.mention_id,
+        tag_id=body.tag_id,
+        source=body.source,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "mention_tag.assigned",
+        {
+            "type": "mention_tag",
+            "id": row["id"],
+            "mention_id": row["mention_id"],
+            "tag_id": row["tag_id"],
+            "source": row["source"],
+        },
+    )
+    return row
+
+
+@app.patch("/mention-tags/{mention_tag_id}")
+def patch_mention_tag(
+    mention_tag_id: int,
+    body: MentionTagUpdate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    row = update_mention_tag(
+        org_id=auth.org_id,
+        mention_tag_id=mention_tag_id,
+        removed=body.removed,
+        source=body.source,
+    )
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "mention_tag.updated",
+        {
+            "type": "mention_tag",
+            "id": row["id"],
+            "mention_id": row["mention_id"],
+            "tag_id": row["tag_id"],
+            "removed": row["removed"],
+            "source": row["source"],
+        },
+    )
+    return row
+
+
+@app.delete("/mention-tags/{mention_tag_id}")
+def remove_mention_tag(
+    mention_tag_id: int,
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    payload = delete_mention_tag(org_id=auth.org_id, mention_tag_id=mention_tag_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "mention_tag.deleted",
+        {"type": "mention_tag", "id": mention_tag_id},
+    )
+    return payload
+
+
+@app.get("/themes")
+def get_themes(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return list_themes(org_id=auth.org_id)
+
+
+@app.post("/themes/extract")
+def post_theme_extract(
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    msg_id = enqueue_org_theme_extract(org_id=auth.org_id)
+    audit(
+        auth.org_id,
+        auth.user.id,
+        "theme.extract_queued",
+        {"type": "themes", "msg_id": msg_id},
+    )
+    return {"org_id": auth.org_id, "queued": True, "msg_id": msg_id}
+
+
+@app.get("/themes/samples")
+def get_theme_samples(
+    auth: AuthContext = Depends(require("admin", "manager")),
+) -> dict[str, object]:
+    return {"org_id": auth.org_id, "samples": extract_fake_theme_samples()}
+
+
+@app.get("/cohorts/options")
+def get_cohort_options(auth: AuthContext = Depends(require())) -> dict[str, object]:
+    return list_cohort_options(org_id=auth.org_id)
+
+
+@app.post("/cohorts/compare")
+def post_cohort_compare(
+    body: CohortCompareRequest,
+    auth: AuthContext = Depends(require()),
+) -> dict[str, object]:
+    return compare_cohorts(
+        org_id=auth.org_id,
+        cohorts=[item.model_dump(by_alias=True) for item in body.cohorts],
+    )
+
+
+@app.post("/cohorts/compare.csv")
+def post_cohort_compare_csv(
+    body: CohortCompareRequest,
+    auth: AuthContext = Depends(require()),
+) -> PlainTextResponse:
+    csv_text = compare_cohorts_csv(
+        org_id=auth.org_id,
+        cohorts=[item.model_dump(by_alias=True) for item in body.cohorts],
+    )
+    return PlainTextResponse(
+        csv_text,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=cohort-compare.csv"},
+    )
+
+
+@app.patch("/themes/{theme_id}")
+def patch_theme(
+    theme_id: int,
+    body: ThemeUpdate,
+    auth: AuthContext = Depends(require("admin", "manager", "agent")),
+) -> dict[str, object]:
+    theme = update_theme(
+        org_id=auth.org_id,
+        theme_id=theme_id,
+        name=body.name,
+        status=body.status,
+    )
+    action = "theme.approved" if body.status == "approved" else "theme.updated"
+    if body.name and body.status != "approved":
+        action = "theme.renamed"
+    audit(
+        auth.org_id,
+        auth.user.id,
+        action,
+        {
+            "type": "theme",
+            "id": theme["id"],
+            "name": theme["name"],
+            "status": theme["status"],
+        },
+    )
+    return theme

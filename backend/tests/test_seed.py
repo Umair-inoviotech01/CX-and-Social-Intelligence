@@ -27,6 +27,15 @@ def test_seed_makes_user_admin_of_test_org(monkeypatch) -> None:
             ("audit", org_id, user_id, action, target)
         ),
     )
+    monkeypatch.setattr(
+        seed,
+        "seed_sample_tags",
+        lambda org_id: {
+            "tags": [{"name": "Sample brand", "sample": True}],
+            "created": 1,
+        },
+    )
+    monkeypatch.setattr("app.tags.enqueue_org_tag_rules", lambda org_id: 1)
 
     seed.seed("user@example.com")
 

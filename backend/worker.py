@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any, Callable
@@ -193,6 +194,14 @@ def _is_media_analysis_job(payload: dict[str, Any]) -> bool:
     return str(payload.get("type") or "").strip().lower() == "media_analysis"
 
 
+def _is_tag_mentions_job(payload: dict[str, Any]) -> bool:
+    return str(payload.get("type") or "").strip().lower() == "tag_mentions"
+
+
+def _is_extract_themes_job(payload: dict[str, Any]) -> bool:
+    return str(payload.get("type") or "").strip().lower() == "extract_themes"
+
+
 def _require_listing_publish_ids(payload: dict[str, Any]) -> tuple[str, int]:
     org_id = require_org_id(
         None if payload.get("org_id") is None else str(payload.get("org_id"))
@@ -201,6 +210,18 @@ def _require_listing_publish_ids(payload: dict[str, Any]) -> tuple[str, int]:
     if change_id is None:
         raise ValueError("change_id is required")
     return org_id, int(change_id)
+
+
+def _require_tag_mentions_org_id(payload: dict[str, Any]) -> str:
+    return require_org_id(
+        None if payload.get("org_id") is None else str(payload.get("org_id"))
+    )
+
+
+def _require_extract_themes_org_id(payload: dict[str, Any]) -> str:
+    return require_org_id(
+        None if payload.get("org_id") is None else str(payload.get("org_id"))
+    )
 
 
 def _require_media_analysis_ids(payload: dict[str, Any]) -> tuple[str, int]:
@@ -280,6 +301,27 @@ def handle_media_analysis_job(conn: psycopg.Connection, payload: dict[str, Any])
 
     org_id, asset_id = _require_media_analysis_ids(payload)
     analyze_media_asset(org_id=org_id, asset_id=asset_id)
+    from app.alerts import evaluate_org_alerts
+    from app.tags import apply_org_tag_rules
+    from app.theme_store import extract_org_themes
+
+    apply_org_tag_rules(org_id=org_id)
+    extract_org_themes(org_id=org_id)
+    evaluate_org_alerts(org_id=org_id)
+
+
+def handle_tag_mentions_job(conn: psycopg.Connection, payload: dict[str, Any]) -> None:
+    from app.tags import apply_org_tag_rules
+
+    org_id = _require_tag_mentions_org_id(payload)
+    apply_org_tag_rules(org_id=org_id)
+
+
+def handle_extract_themes_job(conn: psycopg.Connection, payload: dict[str, Any]) -> None:
+    from app.theme_store import extract_org_themes
+
+    org_id = _require_extract_themes_org_id(payload)
+    extract_org_themes(org_id=org_id)
 
 
 def mark_media_analysis_failed(
@@ -342,6 +384,12 @@ def handle_job(conn: psycopg.Connection, job: dict[str, Any]) -> None:
     if _is_media_analysis_job(payload):
         handle_media_analysis_job(conn, payload)
         return
+    if _is_tag_mentions_job(payload):
+        handle_tag_mentions_job(conn, payload)
+        return
+    if _is_extract_themes_job(payload):
+        handle_extract_themes_job(conn, payload)
+        return
 
     org_id, source_id, sync_run_id = _require_job_ids(payload)
     mark_sync_run_running(conn, org_id=org_id, sync_run_id=sync_run_id)
@@ -370,12 +418,25 @@ def handle_job(conn: psycopg.Connection, job: dict[str, Any]) -> None:
         items=items,
         cursor=next_cursor,
     )
+    from app.media_ingest import ingest_source_media
+
+    ingest_source_media(
+        org_id=org_id,
+        source_id=source_id,
+        source_type=source["type"],
+        items=items,
+    )
     from app.alerts import evaluate_org_alerts
     from app.listening import refresh_org_query_matches
-    from app.sentiment_store import score_missing_mentions
+    from app.sentiment_store import rescore_mock_mentions, score_missing_mentions
+    from app.tags import apply_org_tag_rules
+    from app.theme_store import extract_org_themes
 
     score_missing_mentions(org_id=org_id)
+    rescore_mock_mentions(org_id=org_id)
     refresh_org_query_matches(org_id=org_id)
+    apply_org_tag_rules(org_id=org_id)
+    extract_org_themes(org_id=org_id)
     evaluate_org_alerts(org_id=org_id)
     mark_sync_run_succeeded(conn, org_id=org_id, sync_run_id=sync_run_id)
 
@@ -395,12 +456,19 @@ def _persist_items_and_cursor(
     try:
         with conn.cursor() as cur:
             for item in items:
+                item_type = str(item.get("item_type") or "comment").strip().lower()
+                if item_type not in {"post", "comment", "feedback", "blog"}:
+                    item_type = "comment"
+                media_links = item.get("media_links") or []
+                if not isinstance(media_links, list):
+                    media_links = []
                 cur.execute(
                     """
                     insert into public.mentions (
-                        org_id, source_id, external_id, author, body, published_at, url
+                        org_id, source_id, external_id, author, author_url, body,
+                        published_at, url, item_type, media_links
                     )
-                    values (%s, %s, %s, %s, %s, %s, %s)
+                    values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                     on conflict (org_id, source_id, external_id) do nothing
                     """,
                     (
@@ -408,9 +476,12 @@ def _persist_items_and_cursor(
                         source_id,
                         item["external_id"],
                         item.get("author"),
+                        item.get("author_url"),
                         item.get("body"),
                         item.get("published_at"),
                         item.get("url"),
+                        item_type,
+                        json.dumps([str(link) for link in media_links if link]),
                     ),
                 )
                 inserted += cur.rowcount
@@ -470,6 +541,10 @@ def process_job(
             org_id, change_id = _require_listing_publish_ids(payload)
         elif _is_media_analysis_job(payload):
             org_id, asset_id = _require_media_analysis_ids(payload)
+        elif _is_tag_mentions_job(payload):
+            org_id = _require_tag_mentions_org_id(payload)
+        elif _is_extract_themes_job(payload):
+            org_id = _require_extract_themes_org_id(payload)
         else:
             org_id, _, sync_run_id = _require_job_ids(payload)
         handler(conn, job)
@@ -587,6 +662,38 @@ def enqueue_listing_publish_job(conn: psycopg.Connection, payload: dict[str, Any
         "type": "listing_publish",
         "org_id": org_id,
         "change_id": change_id,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "select pgmq.send(%s, %s) as msg_id",
+            (QUEUE_NAME, Jsonb(message)),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return int(row["msg_id"])
+
+
+def enqueue_extract_themes_job(conn: psycopg.Connection, payload: dict[str, Any]) -> int:
+    org_id = _require_extract_themes_org_id(payload)
+    message = {
+        "type": "extract_themes",
+        "org_id": org_id,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "select pgmq.send(%s, %s) as msg_id",
+            (QUEUE_NAME, Jsonb(message)),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return int(row["msg_id"])
+
+
+def enqueue_tag_mentions_job(conn: psycopg.Connection, payload: dict[str, Any]) -> int:
+    org_id = _require_tag_mentions_org_id(payload)
+    message = {
+        "type": "tag_mentions",
+        "org_id": org_id,
     }
     with conn.cursor() as cur:
         cur.execute(

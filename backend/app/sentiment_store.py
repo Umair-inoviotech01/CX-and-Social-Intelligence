@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from app.config import get_settings
 from app.db import get_connection
 from app.org_scope import require_org_id
 from app.sentiment import get_sentiment_provider
@@ -46,19 +47,47 @@ def score_mention_text(*, org_id: str, mention_id: int, text: str) -> dict[str, 
 
 
 def score_missing_mentions(*, org_id: str) -> int:
+    return _score_mentions(org_id=org_id, include_mock=False)
+
+
+def rescore_mock_mentions(*, org_id: str) -> int:
+    """Rescore uncorrected mock mentions when Gemini is enabled for real text."""
+    settings = get_settings()
+    mode = (settings.sentiment_provider or "mock").strip().lower() or "mock"
+    if mode != "gemini" or not settings.gemini_api_key.strip() or settings.gemini_fake_data_only:
+        return 0
+    return _score_mentions(org_id=org_id, include_mock=True)
+
+
+def _score_mentions(*, org_id: str, include_mock: bool) -> int:
     scoped_org_id = require_org_id(org_id)
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                select id, body
-                from public.mentions
-                where org_id = %s
-                  and sentiment_corrected = false
-                  and sentiment_label is null
-                """,
-                (scoped_org_id,),
-            )
+            if include_mock:
+                cur.execute(
+                    """
+                    select id, body
+                    from public.mentions
+                    where org_id = %s
+                      and sentiment_corrected = false
+                      and (
+                        sentiment_label is null
+                        or sentiment_provider = 'mock'
+                      )
+                    """,
+                    (scoped_org_id,),
+                )
+            else:
+                cur.execute(
+                    """
+                    select id, body
+                    from public.mentions
+                    where org_id = %s
+                      and sentiment_corrected = false
+                      and sentiment_label is null
+                    """,
+                    (scoped_org_id,),
+                )
             rows = [dict(row) for row in cur.fetchall()]
     scored = 0
     for row in rows:

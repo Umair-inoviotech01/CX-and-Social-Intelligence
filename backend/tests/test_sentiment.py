@@ -67,6 +67,14 @@ def test_real_mentions_use_mock_when_gemini_fake_data_only(monkeypatch) -> None:
     assert provider.provider == "mock"
 
 
+def test_real_mentions_use_gemini_when_fake_data_only_is_off(monkeypatch) -> None:
+    monkeypatch.setenv("SENTIMENT_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GEMINI_FAKE_DATA_ONLY", "false")
+    provider = get_sentiment_provider(for_real_mention=True)
+    assert provider.provider == "gemini"
+
+
 def test_viewer_cannot_correct_sentiment(monkeypatch) -> None:
     _auth(monkeypatch, role="viewer")
     response = client.post(
@@ -128,6 +136,46 @@ def test_trends_passes_filters(monkeypatch) -> None:
     assert captured["org_id"] == "1"
     assert captured["source_id"] == 2
     assert captured["query_id"] == 3
+
+
+def test_rescore_mock_mentions_sql_filters_org_id(monkeypatch) -> None:
+    executed = []
+
+    class FakeCursor:
+        def execute(self, sql, params):
+            executed.append((sql, params))
+
+        def fetchall(self):
+            return []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    monkeypatch.setenv("SENTIMENT_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GEMINI_FAKE_DATA_ONLY", "false")
+    monkeypatch.setattr("app.sentiment_store.get_connection", lambda: FakeConn())
+    from app.sentiment_store import rescore_mock_mentions
+
+    assert rescore_mock_mentions(org_id="1") == 0
+    sql, params = executed[0]
+    normalized = " ".join(sql.split()).lower()
+    assert "org_id = %s" in normalized
+    assert "sentiment_provider = 'mock'" in normalized
+    assert params == ("1",)
 
 
 def test_correct_mention_sentiment_sql_filters_org_id(monkeypatch) -> None:

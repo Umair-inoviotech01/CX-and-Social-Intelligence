@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import AlertsPage from './AlertsPage'
 import ApprovalsPage from './ApprovalsPage'
+import ComparePage from './ComparePage'
 import GbpSyncBar from './GbpSyncBar'
 import ListingsPage from './ListingsPage'
 import LocationsPage from './LocationsPage'
@@ -13,6 +14,8 @@ import RanksPage from './RanksPage'
 import ReportsPage from './ReportsPage'
 import ReviewsPage from './ReviewsPage'
 import SyncHealthPage from './SyncHealthPage'
+import TagsPage from './TagsPage'
+import ThemesPage from './ThemesPage'
 import TrendsPage from './TrendsPage'
 import { apiFetch } from './lib/api'
 import { supabase, supabaseConfigured } from './lib/supabase'
@@ -24,6 +27,9 @@ const NAV_GROUPS = [
     items: [
       { id: 'mentions', label: 'Mentions', hint: 'Search collected mentions' },
       { id: 'listening', label: 'Listening', hint: 'Boolean query builder' },
+      { id: 'tags', label: 'Tags', hint: 'Tag manager and sample tags' },
+      { id: 'themes', label: 'Themes', hint: 'Extracted themes and examples' },
+      { id: 'compare', label: 'Compare', hint: 'Cohort volume, voice, and themes' },
       { id: 'trends', label: 'Trends', hint: 'Volume and sentiment charts' },
       { id: 'alerts', label: 'Alerts', hint: 'Rules, alerts, and reputation' },
       { id: 'media', label: 'Media', hint: 'Upload and review assets' },
@@ -84,6 +90,7 @@ function App() {
   const [error, setError] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [unreadAlerts, setUnreadAlerts] = useState(0)
+  const [mentionFilters, setMentionFilters] = useState(null)
 
   useEffect(() => {
     if (!supabase) {
@@ -145,7 +152,16 @@ function App() {
   }
 
   function openScreen(nextScreen) {
+    if (nextScreen !== 'mentions') {
+      setMentionFilters(null)
+    }
     setScreen(nextScreen)
+    setSidebarOpen(false)
+  }
+
+  function openMentions(filters) {
+    setMentionFilters(filters || null)
+    setScreen('mentions')
     setSidebarOpen(false)
   }
 
@@ -271,10 +287,23 @@ function App() {
           {orgId ? (
             <>
               {screen === 'mentions' ? (
-                <MentionsPage orgId={orgId} role={activeMembership?.role} />
+                <MentionsPage
+                  orgId={orgId}
+                  role={activeMembership?.role}
+                  initialFilters={mentionFilters}
+                />
               ) : null}
               {screen === 'listening' ? (
                 <ListeningPage orgId={orgId} role={activeMembership?.role} />
+              ) : null}
+              {screen === 'tags' ? (
+                <TagsPage orgId={orgId} role={activeMembership?.role} />
+              ) : null}
+              {screen === 'themes' ? (
+                <ThemesPage orgId={orgId} role={activeMembership?.role} />
+              ) : null}
+              {screen === 'compare' ? (
+                <ComparePage orgId={orgId} onOpenMentions={openMentions} />
               ) : null}
               {screen === 'trends' ? <TrendsPage orgId={orgId} /> : null}
               {screen === 'alerts' ? (

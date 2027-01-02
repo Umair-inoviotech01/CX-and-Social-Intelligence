@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { apiFetch } from './lib/api'
+import { apiFetch, apiUpload } from './lib/api'
 
-const TARGETS = {
+const YOUTUBE_TARGETS = {
   keyword: {
     label: 'YouTube keyword',
     placeholder: 'coffee shop reviews',
@@ -19,9 +19,42 @@ const TARGETS = {
   },
 }
 
-function sourceQuery(target, value) {
+const SOURCE_KINDS = {
+  youtube: {
+    label: 'YouTube',
+    placeholder: 'coffee shop reviews',
+    empty: 'Enter a YouTube keyword, channel, or video URL',
+  },
+  hackernews: {
+    label: 'Hacker News keyword, new, top, best, or item:ID',
+    placeholder: 'coffee',
+    empty: 'Enter a Hacker News query',
+  },
+  stackexchange: {
+    label: 'Stack Exchange query, or site:stackoverflow keyword',
+    placeholder: 'espresso',
+    empty: 'Enter a Stack Exchange query',
+  },
+  rss: {
+    label: 'RSS or Atom feed URL',
+    placeholder: 'https://example.com/feed.xml',
+    empty: 'Enter a feed URL',
+  },
+  web: {
+    label: 'Allowlisted page URL and CSS selectors',
+    placeholder: 'https://forum.example.com/thread | item=article | text=.body | next=a.next',
+    empty: 'Enter an allowlisted page URL',
+  },
+  reddit: {
+    label: 'Reddit query (API disabled until approved credentials exist)',
+    placeholder: 'coffee',
+    empty: 'Enter a Reddit query, or import a CSV below',
+  },
+}
+
+function sourceQuery(kind, target, value) {
   const text = value.trim()
-  if (target !== 'channel' || !text) {
+  if (kind !== 'youtube' || target !== 'channel' || !text) {
     return text
   }
   if (
@@ -39,13 +72,17 @@ function SyncHealthPage({ orgId, role }) {
   const [loading, setLoading] = useState(false)
   const [syncingId, setSyncingId] = useState(null)
   const [saving, setSaving] = useState(false)
+  const [importing, setImporting] = useState(false)
   const [error, setError] = useState('')
   const [health, setHealth] = useState(null)
   const [youtubeReady, setYoutubeReady] = useState(null)
+  const [kind, setKind] = useState('youtube')
   const [target, setTarget] = useState('keyword')
   const [query, setQuery] = useState('')
   const canSync = role === 'admin' || role === 'manager'
-  const targetMeta = TARGETS[target]
+  const canImport = role === 'admin' || role === 'manager' || role === 'agent'
+  const kindMeta = SOURCE_KINDS[kind]
+  const targetMeta = kind === 'youtube' ? YOUTUBE_TARGETS[target] : kindMeta
 
   async function loadHealth() {
     if (!orgId) {
@@ -97,7 +134,7 @@ function SyncHealthPage({ orgId, role }) {
 
   async function handleCreateSource(event) {
     event.preventDefault()
-    const nextQuery = sourceQuery(target, query)
+    const nextQuery = sourceQuery(kind, target, query)
     if (!nextQuery) {
       setError(targetMeta.empty)
       return
@@ -108,7 +145,7 @@ function SyncHealthPage({ orgId, role }) {
       await apiFetch('/sources', {
         orgId,
         method: 'POST',
-        body: JSON.stringify({ type: 'youtube', query: nextQuery }),
+        body: JSON.stringify({ type: kind, query: nextQuery }),
       })
       setQuery('')
       await loadHealth()
@@ -116,6 +153,26 @@ function SyncHealthPage({ orgId, role }) {
       setError(err.message)
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function handleImport(event) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) {
+      return
+    }
+    setImporting(true)
+    setError('')
+    try {
+      const body = new FormData()
+      body.append('file', file)
+      await apiUpload('/mentions/import', { orgId, body })
+      await loadHealth()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setImporting(false)
     }
   }
 
@@ -127,26 +184,53 @@ function SyncHealthPage({ orgId, role }) {
       <p className={youtubeReady ? 'status-ok' : 'status-warn'}>
         YouTube API: {youtubeReady === null ? 'checking…' : youtubeReady ? 'connected' : 'key missing'}
       </p>
+      <p className="meta">
+        Hacker News and Stack Exchange use official APIs. RSS reads public feeds. Web scrape
+        only runs for SCRAPER_ALLOWED_DOMAINS. Reddit live sync stays disabled until approved
+        API credentials exist; import a CSV meanwhile.
+      </p>
       <button type="button" onClick={loadHealth} disabled={!orgId || loading}>
         Refresh
       </button>
 
       {canSync ? (
-        <form className="source-form" onSubmit={handleCreateSource}>
+        <form
+          className={kind === 'youtube' ? 'source-form source-form-youtube' : 'source-form'}
+          onSubmit={handleCreateSource}
+        >
           <label>
-            Target
+            Source
             <select
-              value={target}
+              value={kind}
               onChange={(event) => {
-                setTarget(event.target.value)
+                setKind(event.target.value)
                 setQuery('')
               }}
             >
-              <option value="keyword">Keyword</option>
-              <option value="channel">Channel</option>
-              <option value="video">Video URL</option>
+              <option value="youtube">YouTube</option>
+              <option value="hackernews">Hacker News</option>
+              <option value="stackexchange">Stack Exchange</option>
+              <option value="rss">RSS</option>
+              <option value="web">Web</option>
+              <option value="reddit">Reddit</option>
             </select>
           </label>
+          {kind === 'youtube' ? (
+            <label>
+              Target
+              <select
+                value={target}
+                onChange={(event) => {
+                  setTarget(event.target.value)
+                  setQuery('')
+                }}
+              >
+                <option value="keyword">Keyword</option>
+                <option value="channel">Channel</option>
+                <option value="video">Video URL</option>
+              </select>
+            </label>
+          ) : null}
           <label>
             {targetMeta.label}
             <input
@@ -156,9 +240,16 @@ function SyncHealthPage({ orgId, role }) {
             />
           </label>
           <button type="submit" disabled={saving}>
-            {saving ? 'Adding…' : 'Add YouTube source'}
+            {saving ? 'Adding…' : `Add ${kindMeta.label.split(' ')[0]} source`}
           </button>
         </form>
+      ) : null}
+
+      {canImport ? (
+        <label className="meta">
+          Import CSV (external_id, text, and optional author, date, url, type, media_links)
+          <input type="file" accept=".csv,text/csv" onChange={handleImport} disabled={importing} />
+        </label>
       ) : null}
 
       {loading ? <p>Loading sync health…</p> : null}
@@ -190,7 +281,7 @@ function SyncHealthPage({ orgId, role }) {
                     {lastRun?.error ? ` — ${lastRun.error}` : ''}
                   </p>
                 </div>
-                {canSync ? (
+                {canSync && source.type !== 'csv' ? (
                   <button
                     type="button"
                     onClick={() => handleSync(source.id)}

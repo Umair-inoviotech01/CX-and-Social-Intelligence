@@ -396,6 +396,10 @@
   grid-template-columns: minmax(140px, 180px) 1fr auto;
 }
 
+.source-form-youtube {
+  grid-template-columns: minmax(120px, 160px) minmax(120px, 160px) 1fr auto;
+}
+
 .status-ok,
 .status-warn {
   display: inline-block;
@@ -417,6 +421,58 @@
 
 .search-form label {
   margin: 0;
+}
+
+.compare-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+
+.compare-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  border: 1px solid var(--border);
+  background: #fff;
+  border-radius: 12px;
+  padding: 8px 12px;
+}
+
+.compare-tab small {
+  color: var(--text);
+  font-size: 12px;
+}
+
+.compare-tab.active {
+  border-color: var(--accent);
+  background: #eff6ff;
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.compare-slot {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  background: #f8fafc;
+}
+
+.compare-slot legend,
+.compare-slot h3 {
+  margin: 0 0 8px;
+}
+
+.compare-slot label {
+  display: block;
+  margin-bottom: 8px;
 }
 
 .mention-list,

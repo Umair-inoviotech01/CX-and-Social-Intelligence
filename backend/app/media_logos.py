@@ -101,6 +101,44 @@ def list_media_logos(*, org_id: str) -> dict[str, Any]:
     }
 
 
+def list_logo_matches(*, org_id: str, logo_id: int | None = None) -> dict[str, Any]:
+    """Return collected media whose OpenCV logo findings match uploaded logos."""
+    scoped_org_id = require_org_id(org_id)
+    filters = ["f.org_id = %s", "f.kind = 'logo'"]
+    params: list[Any] = [scoped_org_id]
+    if logo_id is not None:
+        filters.append("l.id = %s")
+        params.append(logo_id)
+    where_sql = " and ".join(filters)
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                select f.id, f.asset_id, f.text as logo_name, f.confidence,
+                       f.review_status, a.mention_id, a.type as media_type,
+                       m.author, m.body, m.url, s.type as source
+                from public.media_findings f
+                join public.media_assets a
+                  on a.id = f.asset_id
+                 and a.org_id = f.org_id
+                left join public.mentions m
+                  on m.id = a.mention_id
+                 and m.org_id = a.org_id
+                left join public.sources s
+                  on s.id = m.source_id
+                 and s.org_id = m.org_id
+                left join public.media_logos l
+                  on l.org_id = f.org_id
+                 and l.name = f.text
+                where {where_sql}
+                order by f.id desc
+                """,
+                params,
+            )
+            rows = [dict(row) for row in cur.fetchall()]
+    return {"org_id": scoped_org_id, "matches": rows, "total": len(rows)}
+
+
 def load_logo_references(*, org_id: str) -> list[dict[str, Any]]:
     scoped_org_id = require_org_id(org_id)
     with get_connection() as conn:

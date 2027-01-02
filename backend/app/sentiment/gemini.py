@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import httpx
@@ -37,22 +38,26 @@ class GeminiProvider:
             f"Text: {text}"
         )
         url = GEMINI_URL.format(model=settings.gemini_model)
-        try:
-            response = httpx.post(
-                url,
-                params={"key": api_key},
-                json={"contents": [{"parts": [{"text": prompt}]}]},
-                timeout=20.0,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            parsed = _parse_gemini_payload(payload)
-        except Exception:
-            fallback = MockProvider().analyze(text)
-            fallback["provider"] = self.provider
-            return fallback
-        parsed["provider"] = self.provider
-        return parsed
+        for attempt in range(4):
+            try:
+                response = httpx.post(
+                    url,
+                    params={"key": api_key},
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    timeout=30.0,
+                )
+                status_code = int(getattr(response, "status_code", 200) or 200)
+                if status_code in {429, 500, 503}:
+                    raise RuntimeError(f"Gemini HTTP {status_code}")
+                response.raise_for_status()
+                payload = response.json()
+                parsed = _parse_gemini_payload(payload)
+                parsed["provider"] = self.provider
+                return parsed
+            except Exception:
+                if attempt < 3:
+                    time.sleep(1.2 * (attempt + 1))
+        return MockProvider().analyze(text)
 
 
 def _parse_gemini_payload(payload: dict[str, Any]) -> SentimentResult:

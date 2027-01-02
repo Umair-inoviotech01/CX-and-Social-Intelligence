@@ -29,6 +29,11 @@ export default defineConfig({
       '/sentiment': backend,
       '/alerts': backend,
       '/alert-rules': backend,
+      '/tags': backend,
+      '/tag-rules': backend,
+      '/mention-tags': backend,
+      '/themes': backend,
+      '/cohorts': backend,
     },
   },
 })

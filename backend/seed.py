@@ -7,6 +7,7 @@ import sys
 
 from app.audit import audit
 from app.db import get_connection
+from app.tags import seed_sample_tags
 
 TEST_ORG_NAME = "Test Organization"
 
@@ -81,8 +82,16 @@ def seed(email: str) -> None:
 
     org_id = get_or_create_test_org()
     upsert_admin_membership(user_id, org_id)
+    sample_tags = seed_sample_tags(org_id=str(org_id))
+    from app.tags import enqueue_org_tag_rules
+
+    enqueue_org_tag_rules(org_id=str(org_id))
     audit(org_id, user_id, "seed.admin_membership", {"type": "organization", "id": org_id})
     print(f"Seeded {email} as admin of organization {org_id} ({TEST_ORG_NAME}).")
+    print(
+        "Seeded clearly labelled sample tags: "
+        + ", ".join(tag["name"] for tag in sample_tags["tags"] if tag.get("sample"))
+    )
 
 
 def main() -> None:

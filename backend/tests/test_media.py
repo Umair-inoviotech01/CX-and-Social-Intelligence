@@ -159,6 +159,15 @@ def test_media_analysis_job_requires_org_and_asset(monkeypatch) -> None:
         return {"id": asset_id, "status": "failed"}
 
     monkeypatch.setattr("app.media_analysis.analyze_media_asset", fake_analyze_media_asset)
+    monkeypatch.setattr("app.alerts.evaluate_org_alerts", lambda org_id: {"created": 0})
+    monkeypatch.setattr(
+        "app.tags.apply_org_tag_rules",
+        lambda org_id: {"assigned": 0},
+    )
+    monkeypatch.setattr(
+        "app.theme_store.extract_org_themes",
+        lambda org_id: {"created": 0, "assigned": 0, "merged": 0},
+    )
 
     class FakeCursor:
         def execute(self, sql, params=None):

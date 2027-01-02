@@ -24,7 +24,7 @@ def test_create_source_requires_admin_or_manager(monkeypatch) -> None:
     response = client.post(
         "/sources",
         headers=AUTH_HEADERS,
-        json={"type": "sample", "query": "brand"},
+        json={"type": "youtube", "query": "brand"},
     )
     assert response.status_code == 403
 
@@ -60,10 +60,10 @@ def test_create_source_scopes_insert_by_org_id(monkeypatch) -> None:
     response = client.post(
         "/sources",
         headers=AUTH_HEADERS,
-        json={"type": "sample", "query": "brand"},
+        json={"type": "youtube", "query": "brand"},
     )
     assert response.status_code == 200
-    assert created == {"org_id": "1", "type": "sample", "query": "brand"}
+    assert created == {"org_id": "1", "type": "youtube", "query": "brand"}
     assert response.json()["id"] == 10
 
 

@@ -62,6 +62,9 @@ def test_mentions_passes_search_params(monkeypatch) -> None:
         "date_from": "2026-01-01",
         "date_to": "2026-01-31",
         "page": 2,
+        "source": None,
+        "item_type": None,
+        "tag_id": None,
     }
     assert response.json()["mentions"][0]["body"].startswith("The dashboard")
 
@@ -107,7 +110,7 @@ def test_search_mentions_sql_uses_websearch_and_org_id(monkeypatch) -> None:
     assert executed
     for sql, params in executed:
         normalized = " ".join(sql.split()).lower()
-        assert "org_id = %s" in normalized
+        assert "m.org_id = %s" in normalized
         assert "websearch_to_tsquery('english', %s)" in normalized
         assert params[0] == "1"
         assert "dashboard" in params

@@ -31,9 +31,24 @@ class Settings(BaseSettings):
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
     sentiment_provider: str = "mock"
+    theme_provider: str = "mock"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.0-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_fake_data_only: bool = True
+    stackexchange_key: str = ""
+    stackexchange_site: str = "stackoverflow"
+    scraper_allowed_domains: str = ""
+    scraper_delay_seconds: float = 1.0
+    scraper_timeout_ms: int = 15000
+    scraper_max_pages: int = 3
+    media_download_timeout_seconds: float = 20.0
+
+    def allowed_scraper_domains(self) -> set[str]:
+        return {
+            part.strip().lower().rstrip(".")
+            for part in self.scraper_allowed_domains.split(",")
+            if part.strip()
+        }
 
     def public_status(self) -> dict[str, bool]:
         """Report whether required settings are present without exposing values."""

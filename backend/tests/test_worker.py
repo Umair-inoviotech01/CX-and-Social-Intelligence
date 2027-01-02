@@ -16,8 +16,32 @@ from worker import (
 @pytest.fixture(autouse=True)
 def _stub_post_sync_hooks(monkeypatch) -> None:
     monkeypatch.setattr("app.sentiment_store.score_missing_mentions", lambda org_id: 0)
+    monkeypatch.setattr("app.sentiment_store.rescore_mock_mentions", lambda org_id: 0)
     monkeypatch.setattr("app.listening.refresh_org_query_matches", lambda org_id: None)
     monkeypatch.setattr("app.alerts.evaluate_org_alerts", lambda org_id: {"created": 0})
+    monkeypatch.setattr("app.media_ingest.ingest_source_media", lambda **kwargs: 0)
+    monkeypatch.setattr(
+        "app.tags.apply_org_tag_rules",
+        lambda org_id: {"assigned": 0, "skipped_existing": 0, "skipped_removed": 0},
+    )
+    monkeypatch.setattr(
+        "app.theme_store.extract_org_themes",
+        lambda org_id: {"created": 0, "assigned": 0, "merged": 0},
+    )
+
+    class FakeConnector:
+        def fetch(self, query, cursor):
+            return [
+                {
+                    "external_id": "yt-1",
+                    "author": "riley",
+                    "body": "Loved this video",
+                    "published_at": "2026-02-01T00:00:00Z",
+                    "url": "https://www.youtube.com/watch?v=vid1&lc=yt-1",
+                }
+            ], None
+
+    monkeypatch.setattr("worker.get_connector", lambda source_type: FakeConnector())
 
 
 class FakeCursor:
@@ -92,7 +116,7 @@ class FakeConnection:
             {
                 "id": 10,
                 "org_id": 1,
-                "type": "sample",
+                "type": "youtube",
                 "query": "",
                 "cursor": None,
             }
@@ -248,3 +272,75 @@ def test_handle_job_saves_mentions_and_cursor_in_one_transaction() -> None:
     assert "on conflict (org_id, source_id, external_id) do nothing" in insert_sql
     cursor_sql = " ".join(conn.statements[cursor_indexes[0]][0].split()).lower()
     assert "org_id" in cursor_sql
+
+
+def test_tag_mentions_job_requires_org_id(monkeypatch) -> None:
+    called = {}
+
+    def fake_apply(*, org_id):
+        called["org_id"] = org_id
+        return {"assigned": 1}
+
+    monkeypatch.setattr("app.tags.apply_org_tag_rules", fake_apply)
+    conn = FakeConnection()
+    result = process_job(
+        conn,
+        {
+            "msg_id": 12,
+            "read_ct": 1,
+            "message": {"type": "tag_mentions", "org_id": 1},
+        },
+    )
+    assert result == "succeeded"
+    assert called == {"org_id": "1"}
+    assert conn.archived == [12]
+
+
+def test_tag_mentions_job_without_org_id_fails() -> None:
+    conn = FakeConnection()
+    result = process_job(
+        conn,
+        {
+            "msg_id": 13,
+            "read_ct": MAX_ATTEMPTS,
+            "message": {"type": "tag_mentions"},
+        },
+    )
+    assert result == "failed"
+    assert conn.archived == [13]
+
+
+def test_extract_themes_job_requires_org_id(monkeypatch) -> None:
+    called = {}
+
+    def fake_extract(*, org_id):
+        called["org_id"] = org_id
+        return {"created": 1}
+
+    monkeypatch.setattr("app.theme_store.extract_org_themes", fake_extract)
+    conn = FakeConnection()
+    result = process_job(
+        conn,
+        {
+            "msg_id": 14,
+            "read_ct": 1,
+            "message": {"type": "extract_themes", "org_id": 1},
+        },
+    )
+    assert result == "succeeded"
+    assert called == {"org_id": "1"}
+    assert conn.archived == [14]
+
+
+def test_extract_themes_job_without_org_id_fails() -> None:
+    conn = FakeConnection()
+    result = process_job(
+        conn,
+        {
+            "msg_id": 15,
+            "read_ct": MAX_ATTEMPTS,
+            "message": {"type": "extract_themes"},
+        },
+    )
+    assert result == "failed"
+    assert conn.archived == [15]
